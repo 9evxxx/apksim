@@ -151,7 +151,7 @@ public class Host {
     mainThread = Thread.currentThread();
     Timing.mark("framework-ready");
     AdbServer.frameworkReady();
-    SimWindow.boostThread();
+    ThreadQos.ui();
     RuntimeEnvironment.setQualifiers(System.getProperty("apksim.qualifiers"));
     DeviceControls.applyLaunchOptions();
     // By default Robolectric's vsync fires at once and advances the clock itself, which suits tests but
@@ -415,7 +415,7 @@ public class Host {
           }
           boolean nothing = drag == null && pendingScript.isEmpty() && Control.QUEUE.isEmpty() && !Inspect.wanted()
               && System.nanoTime() - lastInput > IDLE_AFTER_INPUT_NANOS;
-          memory.tick(nothing);
+          memory.tick(nothing, false);
           pace(last, idleSleep && nothing);
           continue;
         }
@@ -474,7 +474,7 @@ public class Host {
         boolean quiet = idleSleep && still && (replay == null || replay.done());  // -Dapksim.idleSleep=false: the 2 ms poll, but Host.Memory still sees stillness
         // Not a turn that drew or has a frame coming: render() has cleared the dirty flags quiet reads, so a screen that
         // animates without input would otherwise count as still.
-        memory.tick(still && frames == framesAtTurnStart && ShadowChoreographer.getNextVsyncTimeNanos() == 0);
+        memory.tick(still && frames == framesAtTurnStart && ShadowChoreographer.getNextVsyncTimeNanos() == 0, firstFrame);
         if (!firstFrame || ShadowChoreographer.getNextVsyncTimeNanos() == 0) pace(last, quiet);
       } catch (Throwable crash) {
         // App code (a posted Runnable, input, a lifecycle callback, a draw) threw out of the main looper: on a
@@ -984,7 +984,8 @@ public class Host {
     private long busySince = System.nanoTime();
     private long nextCheck;
     private long baseline = -1;
-    private int lastPressure = 1;
+    /** -1 until the first reading: pressure that was already there is not a change to answer. */
+    private int lastPressure = -1;
     /** While idle, a footprint this far above what the last trim left is trimmed again, at most every 10 s. */
     private static final long RETRIM = 16 << 20;
     /** HeapTrim has been told this still period is idle. */
@@ -993,7 +994,12 @@ public class Host {
     /** The footprint the last trim left (read a second after it), -1 until then. */
     private long trimFloor = -1;
 
-    void tick(boolean quiet) {
+    /**
+     * @param launching before the first frame: nothing is collected then (a full collection is 50-150 ms of the time
+     *     to the first frame, and ran in nearly every launch on a Mac already at the warning level, which the first
+     *     reading took for a rise). The level is read once, so a rise during the launch is answered after it.
+     */
+    void tick(boolean quiet, boolean launching) {
       long now = System.nanoTime();
       if (!quiet) {
         busySince = now;
@@ -1009,9 +1015,11 @@ public class Host {
       }
       if (now - nextCheck < 0) return;
       nextCheck = now + 1_000_000_000L;
+      if (launching && lastPressure >= 0) return;
       int pressure = Footprint.pressure();
       boolean pressed = pressure > 1 && lastPressure == 1;
       lastPressure = pressure;
+      if (launching) return;
       long fp = Footprint.bytes();
       if (fp < 0) return;
       if (baseline < 0) baseline = fp;
