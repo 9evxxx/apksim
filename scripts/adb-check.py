@@ -217,6 +217,60 @@ def covered_windows(serial, port):
     close()
 
 
+def dumpsys(serial):
+    """`dumpsys activity activities|top`, `window windows`, `package`, `alarm`, `jobscheduler` and `notification`, in the
+    formats tools grep: ActivityRecord and Window lines, Package [..] with versionName, Alarm and JOB and
+    NotificationRecord entries from what the app scheduled and posted."""
+    pkg = "dev.apksim.composeapp"
+    adb(serial, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "apksim://notify?kind=ongoing")
+    adb(serial, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "apksim://bluetooth")
+    time.sleep(1)
+    out = adb(serial, "shell", "dumpsys", "activity", "activities")
+    if "ACTIVITY MANAGER ACTIVITIES" not in out or not re.search(r"Hist\s+#0: ActivityRecord\{\w+ u0 " + pkg + r"/\S+ t\d+\}", out):
+        fail(f"dumpsys activity activities lacks the stack's ActivityRecords: {out[:400]!r}")
+    m = re.search(r"mResumedActivity: ActivityRecord\{\w+ u0 " + pkg + r"/(\S+) t\d+\}", out)
+    if not m or "BluetoothActivity" not in m.group(1) or "state=RESUMED" not in out:
+        fail(f"dumpsys activity activities: resumed activity is not the Bluetooth screen: {out[:600]!r}")
+    top = adb(serial, "shell", "dumpsys", "activity", "top")
+    if not re.search(r"^TASK " + pkg + r" id=\d+", top, re.M) or not re.search(r"^  ACTIVITY " + pkg + "/", top, re.M):
+        fail(f"dumpsys activity top is not TASK/ACTIVITY lines: {top[:300]!r}")
+    out = adb(serial, "shell", "dumpsys", "window", "windows")
+    if not re.search(r"Window #0 Window\{\w+ u0 " + pkg + r"/\S+\}:", out) or not re.search(r"mFrame=\[0,0\]\[\d+,\d+\]", out) \
+            or not re.search(r"mCurrentFocus=Window\{\w+ u0 " + pkg, out):
+        fail(f"dumpsys window windows lacks the app's window: {out[:600]!r}")
+    out = adb(serial, "shell", "dumpsys", "package", pkg)
+    if f"Package [{pkg}]" not in out or not re.search(r"versionName=\S+", out) or not re.search(r"versionCode=\d+ minSdk=\d+ targetSdk=\d+", out) \
+            or "android.permission.INTERNET" not in out:
+        fail(f"dumpsys package {pkg} lacks the package's record: {out[:600]!r}")
+    if "Unable to find package: no.such.pkg" not in adb(serial, "shell", "dumpsys", "package", "no.such.pkg"):
+        fail("dumpsys package of an unknown package did not say so")
+    # The Settings tab's Background button schedules job 7 (1 s latency) and an alarm (1.5 s): dump both in the same
+    # shell command as the tap, before either fires.
+    adb(serial, "shell", "am", "start", "-W", "-n", pkg + "/.MainActivity")
+    adb(serial, "shell", "input", "tap", "550", "1690")
+    time.sleep(1)
+    for _ in range(3):
+        adb(serial, "shell", "input", "swipe", "400", "1500", "400", "300")
+    time.sleep(0.5)
+    m = re.search(r"\[(\d+),(\d+),(\d+),(\d+)\] text=\"Background\"", adb(serial, "shell", "apksim", "nodes"))
+    if not m:
+        fail("the Settings tab has no Background button")
+    x, y = (int(m.group(1)) + int(m.group(3))) // 2, (int(m.group(2)) + int(m.group(4))) // 2
+    out = adb(serial, "shell", f"input tap {x} {y}; dumpsys alarm; dumpsys jobscheduler")
+    if "Current Alarm Manager state:" not in out or not re.search(r"Pending alarm batches: [1-9]", out) \
+            or not re.search(r"ELAPSED_REALTIME #0: Alarm\{\w+ type 3 origWhen \d+ whenElapsed \d+ package " + pkg + r"\}", out):
+        fail(f"dumpsys alarm lacks the alarm the app set: {out[:600]!r}")
+    if "Current JobScheduler state:" not in out or not re.search(r"JOB #u0a\d+/7: \w+ " + pkg + r"/\S*TripSyncJob", out) \
+            or "Minimum latency: 1000ms" not in out:
+        fail(f"dumpsys jobscheduler lacks the job the app scheduled: {out[:900]!r}")
+    out = adb(serial, "shell", "dumpsys", "notification")
+    rec = re.search(r"NotificationRecord\(0x\w+: pkg=" + pkg + r" user=UserHandle\{0\} id=\d+ tag=\S+ importance=\d+ key=0\|" + pkg + r"\|", out)
+    if "Current Notification Manager state:" not in out or not rec or "android.title=" not in out:
+        fail(f"dumpsys notification lacks the posted notification's record: {out[:800]!r}")
+    if "Can't find service: nope" not in adb(serial, "shell", "dumpsys", "nope"):
+        fail("dumpsys of an unknown service did not say so")
+
+
 def wait_texts(port, want, seconds=10):
     """The screen's texts once every one of `want` is among them; fails after `seconds`."""
     deadline = time.time() + seconds
@@ -344,6 +398,7 @@ def main():
         else:
             fail(f"the hold had not lifted 5 s after input swipe returned (wanted {want!r}): {texts}")
         bluetooth(serial, port)
+        dumpsys(serial)
         covered_windows(serial, port)
         if request(port, "finish") != "ok":
             fail("finish was not answered")
@@ -354,7 +409,7 @@ def main():
     if "Success" not in adb(serial, "uninstall", PKG, check=False):
         fail("adb uninstall failed")
     print("adb check passed: uiautomator dump, install, am instrument, am broadcast, forward to a local socket,"
-          " UiAutomation read and tap, input swipe hold, pm list features, svc bluetooth, windows covered by dialogs")
+          " UiAutomation read and tap, input swipe hold, pm list features, svc bluetooth, dumpsys, windows covered by dialogs")
 
 
 if __name__ == "__main__":
