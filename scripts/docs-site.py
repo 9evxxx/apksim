@@ -57,6 +57,7 @@ DOCS_HIDDEN = {
     "corpus.md",
     "crawl-deps-spike.md",
     "plan.md",
+    "gaps-plan.md",
     "perf-plan.md",
     "roadmap.md",
     "api-levels.md",
