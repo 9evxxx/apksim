@@ -1,4 +1,4 @@
-# Plan: gaps found against Google's droidsim (2026-12-12)
+# Plan: gaps found against droidsim (2026-12-12)
 
 Not started: this is a plan, nothing here is built. It comes from running apksim 0.88.0 beside the simulator the
 Android CLI ships as a preview (`ANDROID_CLI_APKSIM=1 android apksim`, CLI 1.1.17205650, which calls itself droidsim:
@@ -80,7 +80,7 @@ startup work moved off the main thread. Budget: every corpus app that launches r
 
 **A3. Numbers that stay honest. Sonnet 5.5. 2-3 days.** `scripts/compare.py` (from this session's harness): the
 same APK on apksim and, when the Android CLI is installed, on droidsim, interleaved, wall time to first frame and
-footprint at 10 s. Not in CI (it needs Google's download); run by hand before a release note quotes a comparison.
+footprint at 10 s. Not in CI (it needs droidsim's download); run by hand before a release note quotes a comparison.
 Read G0 before publishing droidsim's numbers anywhere.
 
 **A4. Memory. Opus 5.5. 1-2 weeks.**
@@ -235,7 +235,7 @@ terms on first run: the Android Software Development Kit License Agreement
 the SDK to develop Android apps; no copying beyond backup, redistribution, modification, derivative works or
 reverse engineering; open-source components stay under their own licences. So:
 - **Allowed:** apksim starting the user's own installed `android apksim` to run the user's own app, with nothing of
-  Google's shipped, fetched, changed or wrapped by apksim. That is the user using the SDK for what it is licensed
+  the vendor's shipped, fetched, changed or wrapped by apksim. That is the user using the SDK for what it is licensed
   for.
 - **Not allowed, and not done:** bundling or mirroring any file of the pack (the engine, `libart`, the WebView
   APK), patching it, or building on anything learnt by taking the binaries apart. The adapter (G2) is written
@@ -244,7 +244,7 @@ reverse engineering; open-source components stay under their own licences. So:
   updates or accepts for them, and asks before a run that would start its 277 MB download. Docs say whose tool it
   is, that it is a preview behind an environment variable that may change or go, and that apksim is not affiliated.
 - **Open:** whether the agreement limits publishing benchmark results (read before a README or site page quotes
-  droidsim's numbers; A3). If Google publishes droidsim's source under an open licence, this section and the ART
+  droidsim's numbers; A3). If droidsim's source is published under an open licence, this section and the ART
   decision are worth a second look.
 - AOSP itself (ART, HWUI, Skia, ANGLE) is Apache 2.0 or BSD: building HWUI from source for track B is fine, with
   its notices added to `THIRD-PARTY-NOTICES.md`, which releases ship.
