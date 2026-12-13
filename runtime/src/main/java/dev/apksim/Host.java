@@ -2824,6 +2824,13 @@ public class Host {
           saveFrame(display ? a[2] : a[1], display);
         }
       }
+      case "skp" -> {
+        // skp DIR [N]: the next N frames HWUI draws, as Skia pictures (the HWUI-on-GPU spike's replay input).
+        if (a.length < 2) return "error: skp DIR [FRAMES]";
+        java.nio.file.Path dir = Storage.absolute(a[1]);
+        java.nio.file.Files.createDirectories(dir);
+        hw.capture(dir, a.length > 2 ? Integer.parseInt(a[2]) : 1);
+      }
       case "restart" -> {
         return restart(a.length > 1 ? a[1] : null);
       }

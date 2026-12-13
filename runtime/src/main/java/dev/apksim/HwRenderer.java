@@ -194,6 +194,10 @@ final class HwRenderer {
     long t1 = System.nanoTime();
     // Recording may overlap the previous frame's raster, but HWUI takes one frame at a time.
     idle.acquireUninterruptibly();
+    // The host CPU pipeline never clears its layer update queue (SkiaCpuPipeline::draw, unlike the GL and Vulkan
+    // ones), so a layer removed since stays queued, and HWUI's picture capture dereferences its missing surface.
+    // buildLayer renders and clears the queue. Spike only (docs/internals/hwui-gpu-spike.md).
+    if (capturing || CLEAR_LAYER_QUEUE) renderer.buildLayer(queueFlush);
     syncSignalled.set(false);
     renderer.setFrameCallback(frame -> {
       // Runs on HWUI's render thread, the only way to reach that native thread from here.
@@ -282,6 +286,36 @@ final class HwRenderer {
       current = null;
     }
     reader.close();
+  }
+
+  /**
+   * The next {@code n} frames as Skia pictures, DIR/frame-NNN.skp: what HWUI draws, for replaying on another Skia
+   * backend (docs/internals/hwui-gpu-spike.md). HWUI calls back on its render thread with each frame's picture.
+   */
+  private volatile boolean capturing;
+  private static final boolean CLEAR_LAYER_QUEUE = Boolean.getBoolean("apksim.spike.clearLayerQueue");
+  private final RenderNode queueFlush = RenderNode.create("apksim-queue-flush", null);
+
+  void capture(java.nio.file.Path dir, int n) {
+    java.util.concurrent.atomic.AtomicInteger left = new java.util.concurrent.atomic.AtomicInteger(n);
+    // With no frame in flight: the queue is flushed before the first captured frame is synced.
+    idle.acquireUninterruptibly();
+    try {
+      capturing = true;
+      renderer.buildLayer(queueFlush);
+      renderer.setPictureCaptureCallback(picture -> {
+        int i = n - left.getAndDecrement();
+        if (i >= n) return;
+        try (java.io.OutputStream out = new java.io.BufferedOutputStream(
+            java.nio.file.Files.newOutputStream(dir.resolve(String.format("frame-%03d.skp", i))))) {
+          picture.writeToStream(out);
+        } catch (java.io.IOException | RuntimeException e) {
+          System.err.println("[apksim] skp: " + e);
+        }
+      });
+    } finally {
+      idle.release();
+    }
   }
 
   /** Waits for the frame in flight, for when the exact pixels matter. */
