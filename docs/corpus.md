@@ -1,10 +1,10 @@
-# App corpus (offline half)
+# App corpus (offline and launch halves)
 
 Of the first 171 issues, 77 were found by a real app and 2 by the project's own tests. The translator crashed three
 times on one shape (a super call to a default method: issues 275, 299, 522), each time found by an app at run time as an
 `IncompatibleClassChangeError` or `NoSuchMethodError`; missing native symbols were found the same way. The corpus finds
-such things without running anything: ten open-source APKs (`scripts/corpus.json`: name, URL, SHA-256, no APK is
-committed) are fetched, translated and checked statically. A run-time half (launch each and drive it) is not built.
+such things without running anything: sixteen open-source APKs (`scripts/corpus.json`: name, URL, SHA-256, no APK is
+committed) are fetched, translated and checked statically. The launch half (below) starts each one.
 
 ```
 scripts/corpus.py [--list FILE] [--cache DIR] [--only NAME[,NAME]] [--json OUT] [--fail-on-new BASELINE.json] [--selftest]
@@ -66,11 +66,58 @@ fixtures (`SuperCall$Impl`, `SuperCall2$Impl`) and 1 in `multidex` (`MultiImpl$I
 
 ## Adding an app
 
-Choose one with a stack the list lacks, a URL that stays valid for that exact build (F-Droid moves a superseded build from `/repo/` to `/archive/`: list both
+Choose one with a stack the list lacks (the launch run then says whether it draws), a URL that stays valid for that exact build (F-Droid moves a superseded build from `/repo/` to `/archive/`: list both
 in `urls`, `/repo/` first; one APK per ABI where the app splits, take the arm64 one) and a licence that allows reading it. Download it once, `shasum -a 256`, add the
 entry. Nothing else; the cache is keyed by hash.
 
-## Findings (apksim at the time of writing, macOS, 2026-11-18)
+## The launch run
+
+```
+scripts/corpus-run.py [--only NAME[,NAME]] [--seconds 15] [--apksim "CMD"] [--json OUT] [--markdown OUT] [--selftest]
+```
+
+Each APK is fetched as above and launched cold (`APKSIM_STANDBY=0`, `--headless --no-network`) for 15 s, its output
+read as it comes. The result is `ok` (a first frame, and the process still running at 15 s; its time is recorded),
+`frame+exit` (a first frame, then the process ended inside the window), `fail` (no first frame) or `skipped` (not
+fetched). A failure records one line: the launcher's `exit N: ...` line, the exception under a `FATAL EXCEPTION`, or the
+first output line naming an error, and a process that died of a signal (no `exit` line of the launcher's own) says which.
+By default it runs this checkout's `./apksim` on the Mac; `--apksim "docker run --rm --init -v {dir}:/work IMAGE"` runs
+the image (each APK is linked into a folder of its own, mounted at `{dir}`, and launched as `/work/app.apk`), which is
+what CI does. A first frame says the app drew once, not that it works: the point is the failure's first line, and which
+apps went from `fail` to `ok` between two weeks. Exit 0 whatever happened, 1 only when the tool itself failed.
+`--selftest` (no download, no launch) checks how the script reads a launch's output.
+
+`.github/workflows/corpus.yml`'s `launch` job runs it weekly (Sunday) and by hand, in the linux/arm64 image on an arm64
+runner (the apps ship arm64-v8a libraries: an x86_64 image would load none of them), writes the table
+to the job summary and keeps the JSON as `corpus-run-report`. Not a required check; a hand dispatch runs the nightly job too (its `only` input narrows both). Times from a shared
+runner are for comparing one week with the next, not with a Mac's.
+
+### Result (apksim 194bdb33, macOS, 2026-12-13, `--seconds 15`)
+
+| APK | stack | result | what happened |
+|---|---|---|---|
+| markor | plain Views | ok, first frame 3.4 s | |
+| wikipedia | Views + Kotlin, R8 | ok, 3.1 s | |
+| homeassistant | Kotlin + Compose, R8 | ok, 2.4 s | |
+| florisboard | Compose, Rust library | ok, 3.6 s | |
+| gramophone | Media3 | ok, 2.8 s | (crashed on the runtime's Guava before relocation, D1) |
+| mpv | libmpv, FFmpeg | ok, 1.8 s | |
+| fossify-gallery | Views, image codecs | ok, 2.2 s | |
+| localsend | Flutter | fail | exit 134: Dart's event handler aborts, `pipe2` unsupported by the loader (`eventhandler_linux.cc: 78: Pipe creation failed`) |
+| trudido | Flutter | fail | the same abort |
+| tu-expense | Flutter | fail | the same abort |
+| sossoldi | Flutter | fail | the same abort |
+| jitsi | React Native, WebRTC | fail | `NullPointerException: Cannot invoke "f3.z.z()" because "<local9>" is null at f3.N.u` (React Native start-up) |
+| demodulate | React Native | fail | exit 10: `NullPointerException` in `java.io.File.<init>` from SoLoader's `ApplicationSoSource` (the application's native library folder is null) |
+| syncup | React Native | fail | the same SoLoader `NullPointerException` |
+| wireguard | Go library | fail | killed by SIGSYS about 1 s in (`libwg-go.so`: `setresuid`, `setresgid` have no implementation) |
+| luanti | native C++ on GLES | fail | killed by SIGABRT (`native abort`); one run drew a first frame at 1.9 s before the abort, so it is not stable |
+
+Seven of sixteen reach a first frame (times are one run each, with the machine not idle). No React Native app of the list runs today (one that does was wanted: the
+three that exist stop in start-up code, two of them in the same SoLoader call, which is the next thing to look at), nor does any Flutter one. A row that changes between two weekly runs is the signal; read the
+JSON of both.
+
+## Findings (apksim at the time of writing, macOS, 2026-11-18; the six rows from trudido down: December 2026)
 
 | APK | stack | classes | translate failures | link errors | missing imports |
 |---|---|---|---|---|---|
@@ -84,6 +131,12 @@ entry. Nothing else; the cache is keyed by hash.
 | wireguard | Go library | 2,099 | 0 | 0 | 3 in 2 |
 | mpv | libmpv, FFmpeg | 1,293 | 0 | 0 | 74 in 4 |
 | fossify-gallery | Views, image codecs | 7,237 | 0 | 0 | 13 in 2 |
+| trudido | Flutter | 4,194 | 0 | 0 | 45 in 1 |
+| tu-expense | Flutter | 2,002 | 0 | 0 | 60 in 5 |
+| sossoldi | Flutter | 4,435 | 0 | 0 | 45 in 1 |
+| demodulate | React Native | 7,375 | 0 | 43 | 16 in 5 |
+| syncup | React Native | 27,429 | 0 | 5 | 42 in 13 |
+| luanti | native C++ on GLES | 4,559 | 0 | 0 | 42 in 1 |
 
 Link errors:
 
@@ -104,6 +157,10 @@ Link errors:
   is a known gap rather than a crash. It does mean an app that gates on the level reads a lower one than a current phone.
 - **homeassistant 1 `abstract-special`**: `CronetEngineBase.newBidirectionalStreamBuilder` calls the superclass's abstract
   method of the same signature (AbstractMethodError if reached; the bundled Cronet's own code, probably a path nothing takes).
+
+- **demodulate 43 `icce-indirect-super`, syncup 5 `no-such-method`**: not looked at. demodulate is the jitsi shape again
+  (`AwakeTimeSinceBootClock.now`, `RootViewManager.removeAllViews`: React Native view managers). Neither app gets past
+  SoLoader start-up in the launch run, so whether any is reached is unknown.
 
 Since the check resolves against the runtime's whole class path (2026-12-12; the table above is from before):
 wikipedia 10, homeassistant 24 and gramophone 2 link errors, the new ones all framework methods newer than API 36
