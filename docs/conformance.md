@@ -384,12 +384,12 @@ KeyguardManager, ActivityManager, UiModeManager, locale, accessibility, notifica
   line), prints every differing key (device value, apksim's) and exits 1 for a difference not in
   `testapks/composeapp/device-probe-known.tsv` (KEY, apksim's value, reason: `(a)` can crash or mislead an app, `(b)` cosmetic or
   by design), for a known one whose value moved and for a known one that no longer differs, so a fix removes its line. A reason
-  starting `linux:` or `mac:` binds a line to one OS (none today: the Mac and the Linux image gave the same 117). CI's `tests`
+  starting `linux:` or `mac:` binds a line to one OS (none today: the Mac and the Linux image gave the same 116). CI's `tests`
   leg runs it against the image (16 s under Rosetta).
 - The check expects the host to have a network interface: the `conn.*` and `wifi.*` keys come from the host's networks.
 - A new probe: add it to the test, regenerate the table on an emulator, run the check and classify what it shows.
 
-Today, in a test run: 117 of 295 differ, 73 of them (a). Not fixed here, recorded.
+Today, in a test run: 116 of 295 differ, 72 of them (a). Not fixed here, recorded.
 
 (a) Likely to crash or mislead:
 
@@ -401,7 +401,7 @@ Today, in a test run: 117 of 295 differ, 73 of them (a). Not fixed here, recorde
 | ActivityManager | `getMemoryInfo` totalMem and availMem 0 (a ratio divides by zero); `deviceConfigurationInfo.reqGlEsVersion` 0 |
 | Audio | `getProperty(OUTPUT_SAMPLE_RATE / OUTPUT_FRAMES_PER_BUFFER)` null (`toInt()` throws); `getDevices` empty for inputs and outputs |
 | Display | `getHdrCapabilities()` null (NPE on `.supportedHdrTypes`); `getSupportedModes()` empty |
-| Package | `getInstallSourceInfo(self)` throws `NameNotFoundException` (device: installer null); `signingInfo` null; `nativeLibraryDir` null |
+| Package | `getInstallSourceInfo(self)` throws `NameNotFoundException` (device: installer null); `signingInfo` null |
 | WifiManager | `getDhcpInfo()` null |
 | IMM | no enabled or listed input method |
 | MediaCodecList | empty in a test run (running instances list H.264, HEVC, VP9, AAC, MP3): `codec.*` 8 keys |
