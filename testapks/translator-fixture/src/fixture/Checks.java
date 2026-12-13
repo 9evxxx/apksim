@@ -1,5 +1,7 @@
 package fixture;
 
+import java.lang.reflect.Method;
+
 /**
  * apksim's translator check (scripts/check-translator.sh): R8-built code whose shapes the DEX translator once
  * miscompiled, run after translation. Returns "" when every check passes, else what went wrong.
@@ -101,6 +103,27 @@ public final class Checks {
       expect(out, "unregister by level", java.util.List.of("direct", "transport t", "removed"), log);
     } catch (RuntimeException e) {
       out.append("Shapes threw ").append(e).append('\n');
+    }
+    try {
+      // A public member of a class that is not public, from another package (react-native-svg's view managers).
+      Object h = fixture.hidden.Factory.make();
+      expect(out, "Method.invoke on a public method of a non-public class", "hidden!", Reflect.invoke(h));
+      expect(out, "Constructor.newInstance on a non-public class", "Hidden", Reflect.construct(h));
+      expect(out, "Field.set/get on a non-public class", "set", Reflect.field(h));
+      expect(out, "what ART refuses stays refused", "method refused, field refused, final refused", Reflect.refused(h));
+      expect(out, "a package-private method from its own package", "package", fixture.hidden.Factory.packageWho(h));
+      expect(out, "a private final field read, then written, by its own class", "secret, final refused",
+          fixture.hidden.Factory.selfField(h));
+      StringBuilder self = new StringBuilder();
+      Method opened = fixture.hidden.Factory.selfMethod(h, self);
+      expect(out, "a private method called by its own class", "private", self.toString());
+      expect(out, "that Method reused by another class", "refused", Reflect.reuse(opened, h));
+      expect(out, "a protected method on the subclass's own instance", "protected", new Sub().viaSelf());
+      expect(out, "a protected method on another instance", "refused", new Sub().viaOther());
+      // Class.forName is caller-sensitive: through Method.invoke it must still see this class's loader.
+      expect(out, "Class.forName through Method.invoke", "Factory", Reflect.forName("fixture.hidden.Factory"));
+    } catch (ReflectiveOperationException | RuntimeException e) {
+      out.append("Reflect threw ").append(e).append('\n');
     }
     return out.toString();
   }

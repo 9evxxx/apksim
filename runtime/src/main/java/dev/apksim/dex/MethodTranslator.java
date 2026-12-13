@@ -2792,6 +2792,19 @@ final class MethodTranslator implements Opcodes {
       call(INVOKESTATIC, ownerName, m, !"<init>".equals(m.name()) && isInterface.test(ownerName));
     } else {
       load(s, rs[0], K_OBJ);
+      if (kind == 0 && ownerName.startsWith("java/lang/reflect/") && ART_ACCESS.contains(ownerName + "." + m.name() + m.descriptor())) {
+        // Reflection with ART's access rules: a public member of a class that is not public is reachable. ArtAccess
+        // swaps in an accessible copy of the member where ART would allow this class the call; the call itself stays
+        // here, so a caller-sensitive target (Class.forName) still sees the app's class.
+        boolean ctor = "java/lang/reflect/Constructor".equals(ownerName);
+        if (ctor) mv.visitInsn(ACONST_NULL);
+        else load(s, rs[1], K_OBJ);
+        mv.visitLdcInsn(Type.getObjectType(owner));
+        String helper = ctor ? "constructor" : "java/lang/reflect/Method".equals(ownerName) ? "method"
+            : m.name().startsWith("set") ? "fieldWrite" : "fieldRead";
+        mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/dex/ArtAccess", helper,
+            "(L" + ownerName + ";Ljava/lang/Object;Ljava/lang/Class;)L" + ownerName + ";", false);
+      }
       loadArgs(s, rs, 1, m.params());
       switch (kind) {
         case 0 -> call(INVOKEVIRTUAL, ownerName, m, false);
@@ -3220,6 +3233,25 @@ final class MethodTranslator implements Opcodes {
       return;
     }
     mv.visitMethodInsn(opcode, ownerName, m.name(), m.descriptor(), itf);
+  }
+
+  /** The reflective calls ArtAccess checks first, as owner.name+descriptor. */
+  private static final Set<String> ART_ACCESS = artAccess();
+
+  private static Set<String> artAccess() {
+    java.util.HashSet<String> s = new java.util.HashSet<>();
+    s.add("java/lang/reflect/Method.invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+    s.add("java/lang/reflect/Constructor.newInstance([Ljava/lang/Object;)Ljava/lang/Object;");
+    String f = "java/lang/reflect/Field.";
+    s.add(f + "get(Ljava/lang/Object;)Ljava/lang/Object;");
+    s.add(f + "set(Ljava/lang/Object;Ljava/lang/Object;)V");
+    String[][] prims = {{"Boolean", "Z"}, {"Byte", "B"}, {"Char", "C"}, {"Short", "S"}, {"Int", "I"}, {"Long", "J"},
+        {"Float", "F"}, {"Double", "D"}};
+    for (String[] p : prims) {
+      s.add(f + "get" + p[0] + "(Ljava/lang/Object;)" + p[1]);
+      s.add(f + "set" + p[0] + "(Ljava/lang/Object;" + p[1] + ")V");
+    }
+    return Set.copyOf(s);
   }
 
   /** java.time classes whose now() and now(ZoneId) app code reads the wall clock through. */

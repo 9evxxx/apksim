@@ -185,6 +185,35 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `SuperCall3` (overriding superclass), `SuperCall4` (redeclaring own interface). Only those classes' bytecode changed
   (`translate-all.java`: the test app identical; jitsi 56 classes and demodulate 48, these and SoLoader's `mapLibraryName` call); the corpus's link check went from
   55 and 43 `icce-indirect-super` to 0.
+- **Reflective access** (`dev.apksim.dex.ArtAccess`): ART's `Method.invoke`, `Constructor.newInstance` and `Field`
+  reads and writes check only the member's own access against the caller (reflection.cc `VerifyAccess`), so a public
+  member of a class that is not public is reachable from any package; the JDK checks the class's access too and throws
+  `IllegalAccessException`. React Native's prop setters (`ViewManagersPropertyCache`) call public setters of
+  react-native-svg's `VirtualViewManager$c`, a class that is not public, and demodulate's Settings tab crashed on it.
+  R8 had stripped the class's inner-class record, so widening only nested classes would not have reached it, and
+  marking every translated class public would change what `getModifiers()` reports. Instead, before each of app
+  code's `Method.invoke`, `Constructor.newInstance`, `Field.get`/`set` and the eight primitive `getX`/`setX` pairs,
+  `MethodTranslator.emitInvoke` passes the member, the receiver and the calling class (an `ldc` of the class being
+  translated) to `ArtAccess.method`/`constructor`/`fieldRead`/`fieldWrite`, and makes the call as written on the member
+  that comes back. That is the member itself for a public member of a public class or one already accessible (the
+  usual call: two flag reads), and when ART would refuse the call too (a package-private or private member from
+  elsewhere, a protected one on another class's instance, a final field written without `setAccessible`); else an
+  accessible copy of it, made once per member and cached (found among `getDeclaredMethods`/`getDeclaredFields` by `equals`, which compares the type too: R8 gives fields of different types one name, and a by-name lookup could return the wrong one; no fixture case, as Java source cannot declare such a pair). The cache holds members strongly (apps do not unload classes), and remembers a member the JDK will not open (a named module's, `trySetAccessible` false) so a refused call does not search again. The call stays in the
+  app's class, so a caller-sensitive target (`Class.forName` through `Method.invoke`) still sees the app's class and
+  loader; and the app's own object is never made accessible, so a `Field` opened for a read by its own class still
+  refuses a write to a final field, and a private `Method` opened for its own class still refuses another class (a
+  first design wrapped the call in `ArtAccess` and called `setAccessible` on the app's object: the fixture's
+  `forName`, final-field and reuse checks fail with it). Not covered: `Class.newInstance`,
+  `MethodHandles.Lookup.unreflect*`, and reflection that runs in framework or runtime code on the app's behalf.
+  Fixture: `fixture.Reflect`, `fixture.Sub` and `fixture.hidden.*` (a package-private class's public method,
+  constructor and field from another package; its package-private and private members, a final field and a protected
+  method on another instance staying refused; `Class.forName` invoked reflectively). In the R8 build R8 makes the
+  package-private and protected methods public (so ART would allow those calls there too): only the D8 build checks
+  them. Bytecode changes only in classes that call these methods
+  (`translate-all.java`: 120 of the test app's 20,849 classes, 73 of demodulate's 7,375, exactly the classes whose
+  DEX code names one of them); startup unchanged (`bench.py` interleaved on the test app from two fresh checkouts,
+  warm medians 662/492/322/278 ms before against 381/281/266/262 after, the machine busy); the test app's suite
+  passes (535 tests, none failed).
 
 - What the caches leave of a launch (2026-12-12, launch.md "Apps the cache was not trained on"): with a class cache
   and load hints, three corpus apps' warm launches translate nothing on the main thread and define their 2,000-2,600
