@@ -93,6 +93,14 @@ drive 'tap 300 256' 'wait 1500' 'shot /work/trips.png' >/dev/null
 after="$(trip)"
 echo "Trips: $before -> $after"
 [[ -n "$before" && -n "$after" && "$before" != "$after" ]] || { echo "the trip rename did not show" >&2; exit 1; }
+# `ui find` (docs/internals/control-commands.md): the trips' three "Rename" icons share a label, and their test tags
+# (testTagsAsResourceId on here) tell them apart; `nodes` gives every node its role and actions.
+renames="$(drive 'ui find desc=Rename' | grep -oE '"count":[0-9]+')"
+second="$(drive 'ui find desc=Rename resId=rename-1')"
+echo "ui find: $renames"
+[[ "$renames" == '"count":3' && "$second" == *'"count":1,'* && "$second" == *'"resId":"rename-1"'* ]] \
+  || { echo "ui find did not tell the Rename icons apart: $second" >&2; exit 1; }
+drive nodes | grep -q 'clickable role="[A-Za-z]*" actions="click' || { echo "nodes has no role and actions" >&2; exit 1; }
 
 # Touch mode (issue 424): on from the start with no view focused, a navigation key leaves it (and gives a view focus,
 # as a device does), the next touch enters it again. The activity's window has the window focus throughout.

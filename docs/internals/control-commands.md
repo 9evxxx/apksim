@@ -276,6 +276,22 @@ encoder); with a window `.mov` H.264, or `.avi` if the file name says so. Config
 Every answer is one line (`Control.oneLine`: line breaks become `; `), as every client reads one line per command.
 `nodes tree [all]` (every accessibility node with depth, class, id and flags, records split by U+001E: what `scripts/crawl.py`
 hashes and taps),
+`nodes` gives each node `role="..."` (`Nodes.Node.role`: the role description Compose sets for a Tab or Switch, else the
+class's simple name, so a Compose node without a role is `View`) and, when it has any, `actions="click,long-click,set-text,scroll"`
+(from its accessibility actions; any scroll direction is `scroll`), after the attributes it had (none renamed: readers
+that list the keys they know, as `mcp.py` did, add these two).
+`ui find SELECTOR [limit=N]` (`Selector`, issue 836): the accessibility nodes of the windows `nodes` reads that meet every
+`KEY=VALUE` word, as `{"count":N,"nodes":[...]}`, the first N (20) in `nodes` order, each with its `ui tree` id (as
+`nodes tree ids`), `bounds`, `text`/`desc`/`hint`/`resId`/`testTag` when set, `role`, `actions`, `clickable`, `enabled`,
+`field` and `offscreen` when scrolled away. Keys: `text` (whole, any case), `textContains`, `desc`, `resId` = `testTag`
+(the resource id whole or after `:id/`, or the test tag), `role` (any case), `clickable`/`enabled`/`field` `true|false`.
+A word without `KEY=` continues the value before it (`text=Add trip`), since the line is split at spaces; an unknown key,
+a key twice or an empty value is an `error:`. A Compose test tag reaches accessibility as a resource id only with
+testTagsAsResourceId; otherwise Compose lists it as extra data (`androidx.compose.ui.semantics.testTag`) and fills it only
+when asked with a non-null argument Bundle (`Node.testTag`). It answers on the main thread (no snapshot), so in test runs
+too. `Selector.parse`/`find` are the one place selectors are read and matched: `mcp.py`'s `selector` sends `ui find`.
+`ui-inspect-check.py` (tag with testTagsAsResourceId off, a view id), `ci-smoke.sh` (three same-label icons told apart
+by tag, `role`/`actions` in `nodes`), `mcp-check.py` (selectors in `nodes`, `tap`, `type`; an ambiguous one refused).
 `ctl.py apps|container PKG|erase PKG` lists, locates and deletes app data (erase refuses while an instance holds it),
 erase with each slot's `<slot>.device/` (its /sdcard and Settings values, `SlotDevice`).
 `scripts/ctl.py list` / `ctl.py [@PID|@PORT|@APKNAME] CMD [ARGS] [';' CMD...]` finds running instances by themselves

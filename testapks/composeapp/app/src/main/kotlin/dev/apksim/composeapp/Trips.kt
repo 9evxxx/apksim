@@ -12,9 +12,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 
-/** The Trips tab: the trips kept in SQLite (a tap renames the first between two names) and a note field. */
+/**
+ * The Trips tab: the trips kept in SQLite (a tap renames the first between two names) and a note field. Every row's
+ * "Rename" icon has the same label and its own test tag (rename-0, rename-1...): what `ui find` tells apart.
+ */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun Trips(db: Db) {
@@ -47,7 +51,7 @@ fun Trips(db: Db) {
               Text(title, style = MaterialTheme.typography.titleLargeEmphasized)
               Text(TRIP_DATES[index % TRIP_DATES.size], style = MaterialTheme.typography.bodyMedium)
             }
-            Icon(Icons.Filled.Edit, "Rename")
+            Icon(Icons.Filled.Edit, "Rename", Modifier.testTag("rename-$index"))
           }
         }
       }

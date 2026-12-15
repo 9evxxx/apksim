@@ -39,10 +39,10 @@ first request. Only tools are offered.
 |---|---|
 | `launch` | Start an APK (`apk`, `options`, `window`, `fresh` (default), `record`). Answers with the first screen. |
 | `instances`, `quit` | List, stop. `instance` is optional while only one runs. |
-| `tap` | By `ref` (`e3`), by `text` (exact, else substring; several matches answer with their refs), or `x`,`y`. |
-| `type`, `key`, `swipe`, `back`, `open_url` | `type` may tap a `ref`/`tap_text` first. `swipe` by `direction` or coordinates (sent as `drag`: it scrolls the distance, no fling). |
+| `tap` | By `ref` (`e3`), by `text` (exact, else substring; several matches answer with their refs), by `selector` (below; it must name one node), or `x`,`y`. |
+| `type`, `key`, `swipe`, `back`, `open_url` | `type` may tap a `ref`/`tap_text`/`selector` first. `swipe` by `direction` or coordinates (sent as `drag`: it scrolls the distance, no fling). |
 | `device` | `appearance`, `locale`, `fontscale`, `rotate`, `network`, `permission`, plus `timezone`, `animscale`, `bluetooth`, `device`, `lock`, `unlock`, `home`, `resume`, `recreate`. Values are matched against a pattern per setting. |
-| `nodes` | The screen, filtered by `text`; `bounds` adds coordinates. |
+| `nodes` | The screen, filtered by `text`; `bounds` adds coordinates. With `selector`: its matches, a line each: ref (or `@l,t,r,b` for a node `nodes` folds away), label, `#tag`, role, actions. |
 | `inspect` | The UI hierarchy for layout questions, views and Compose layout nodes together (docs/ui-inspection.md). `action` `tree` (default): an outline, a line a node (`id`, composable or class, `#resource-id` or test tag, text, bounds, state, `(File.kt:line)` or the layout XML, recompositions), at most `max_lines` (150), narrowed by `under` (an id), `depth`, `text`; `node`: everything about one `id` as JSON; `at`: the node at `x`,`y` and its path; `names` `on`/`off`: composables' names and call sites (on composes the screen again); `recompositions` `on`/`off`/`reset`. |
 | `screenshot` | An image, long side 640 px unless `max_size` says otherwise (0: full size). Only when called. |
 | `logcat`, `activity` | Tail of the app's log (`filter`, `lines`), top activity. |
@@ -61,6 +61,15 @@ text, or the same place with other text). A text-less clickable box holding one 
 nav item or list row is one line; the answer lists changed, then added, then removed nodes, and more than 30 end with a pointer to `nodes` (so on a
 new screen it is what went that is cut, not what came). A node line is
 `ref "label" click|field`.
+
+### Selectors
+
+`selector` is the instance's `ui find` (docs/internals/control-commands.md): `KEY=VALUE` words, all of which a node
+must meet. Keys: `text` (the whole text, any case), `textContains`, `desc` (content description), `resId` or
+`testTag` (a View's resource id, whole or after `:id/`, or a Compose test tag, with testTagsAsResourceId on or off),
+`role` (`Button`, `TextView`, `Tab`...: the role description, else the class name), `clickable`, `enabled`, `field`
+(`true`/`false`). `desc=Rename resId=rename-1` is the second of three icons labelled "Rename". A `tap` or `type`
+whose selector matches several nodes taps none: the error lists each match, so a narrower selector or a ref follows.
 
 ## Safety
 

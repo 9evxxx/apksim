@@ -17,6 +17,8 @@ import java.util.function.Consumer;
 final class Nodes {
   private Nodes() {}
 
+  private static final String TEST_TAG = "androidx.compose.ui.semantics.testTag";
+
   /** One node and how to act on it. */
   static final class Node {
     final View host;
@@ -40,6 +42,48 @@ final class Nodes {
 
     String description() {
       return info.getContentDescription() == null ? "" : info.getContentDescription().toString();
+    }
+
+    /**
+     * A Compose node's testTag, which Compose hands out as extra data on request even with testTagsAsResourceId off
+     * (then the node has no resource id); "" for a view or an untagged node.
+     */
+    String testTag() {
+      if (virtualId == AccessibilityNodeProvider.HOST_VIEW_ID || !info.getAvailableExtraData().contains(TEST_TAG)) return "";
+      host.getAccessibilityNodeProvider().addExtraDataToAccessibilityNodeInfo(virtualId, info, TEST_TAG, new Bundle());  // Compose answers nothing for null
+      CharSequence t = info.getExtras().getCharSequence(TEST_TAG);
+      return t == null ? "" : t.toString();
+    }
+
+    /** The role a screen reader says: the role description (Compose's Tab) if any, else the class's simple name. */
+    String role() {
+      CharSequence d = info.getExtras().getCharSequence("AccessibilityNodeInfo.roleDescription");
+      if (d != null && d.length() > 0) return d.toString();
+      String c = info.getClassName() == null ? "" : info.getClassName().toString();
+      return c.substring(c.lastIndexOf('.') + 1);
+    }
+
+    /** What the node offers to do, of click, long-click, set-text and scroll (any direction), in its own order. */
+    List<String> actions() {
+      List<String> out = new ArrayList<>(4);
+      for (AccessibilityNodeInfo.AccessibilityAction a : info.getActionList()) {
+        int id = a.getId();
+        String name = id == AccessibilityNodeInfo.ACTION_CLICK ? "click"
+            : id == AccessibilityNodeInfo.ACTION_LONG_CLICK ? "long-click"
+            : id == AccessibilityNodeInfo.ACTION_SET_TEXT ? "set-text"
+            : id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                || id == android.R.id.accessibilityActionScrollUp || id == android.R.id.accessibilityActionScrollDown
+                || id == android.R.id.accessibilityActionScrollLeft || id == android.R.id.accessibilityActionScrollRight ? "scroll"
+            : null;
+        if (name != null && !out.contains(name)) out.add(name);
+      }
+      return out;
+    }
+
+    /** The node's id in `ui tree`: v12 for a view's own node, c345 for a Compose node, v12:7 for another provider's. */
+    String uiId() {
+      if (virtualId == AccessibilityNodeProvider.HOST_VIEW_ID) return "v" + InspectTree.id(host);
+      return ViewTree.isCompose(host) ? "c" + virtualId : "v" + InspectTree.id(host) + ":" + virtualId;
     }
 
     /** The same node read again, or null if it is gone. */
@@ -197,6 +241,9 @@ final class Nodes {
       if (!n.description().isEmpty()) b.append("desc=\"").append(quote(n.description())).append("\" ");
       CharSequence id = i.getViewIdResourceName();  // a View's id, or Compose's testTag with testTagsAsResourceId
       if (id != null && id.length() > 0) b.append("id=\"").append(quote(id.toString())).append("\" ");
+      b.append("role=\"").append(quote(n.role())).append("\" ");
+      List<String> actions = n.actions();
+      if (!actions.isEmpty()) b.append("actions=\"").append(String.join(",", actions)).append("\" ");
       b.append("; ");
     }
     return b.toString();
@@ -243,12 +290,7 @@ final class Nodes {
           .append(r.left).append(',').append(r.top).append(',').append(r.right).append(',').append(r.bottom).append('\t')
           .append(flat(i.isPassword() ? "" : n.text())).append('\t').append(flat(n.description())).append('\t')
           .append(flat(n.hint()));
-      if (ids) {
-        b.append('\t');
-        if (n.virtualId == AccessibilityNodeProvider.HOST_VIEW_ID) b.append('v').append(InspectTree.id(n.host));
-        else if (ViewTree.isCompose(n.host)) b.append('c').append(n.virtualId);
-        else b.append('v').append(InspectTree.id(n.host)).append(':').append(n.virtualId);
-      }
+      if (ids) b.append('\t').append(n.uiId());
       b.append('\u001e');
     });
     return b.toString();
