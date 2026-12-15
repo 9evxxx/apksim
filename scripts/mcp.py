@@ -605,7 +605,8 @@ class Server:
         """The on-screen nodes a selector names (the instance's `ui find`), each with its ref where the last answer has one."""
         if not isinstance(sel, str) or not sel.strip() or any(ord(c) < 32 for c in sel):
             raise Fail("selector: KEY=VALUE words, such as resId=fab or desc=Rename role=Button")
-        found = [n for n in json.loads(self.act(i, "ui find %s limit=50" % sel))["nodes"] if not n.get("offscreen")]
+        r = json.loads(self.act(i, "ui find %s limit=50" % sel))
+        found = [n for n in r["nodes"] if not n.get("offscreen")]
         known = {}
         for n in i.tree.nodes:
             known[n["b"]] = n["ref"]
@@ -614,14 +615,14 @@ class Server:
         for n in found:
             n["b"] = tuple(n["bounds"])
             n["ref"] = known.get(n["b"])
-        return found
+        return found, r["count"]
 
     def find(self, i, a):
         """The node a ref, selector or text names, from the screen as it is now; selector and text must name one."""
         if a.get("ref"):
             return self.resolve(i, a["ref"])
         if a.get("selector"):
-            ex = self.select(i, a["selector"])
+            ex, _ = self.select(i, a["selector"])
             if len(ex) != 1:
                 raise Fail("no node matches %s: call nodes" % a["selector"] if not ex else "%d nodes match: narrow the selector or use a ref (%s)" % (
                     len(ex), "; ".join(found_line(n) for n in ex[:6])))
@@ -734,8 +735,9 @@ class Server:
         self.settle(i)
         added, removed, changed = i.tree.update(self.nodes(i))
         if a.get("selector"):
-            found = self.select(i, a["selector"])
-            return "%s | %d nodes\n%s" % (self.activity(i), len(found), "\n".join(
+            found, total = self.select(i, a["selector"])
+            more = " (the first 50 of %d matches)" % total if total > 50 else ""
+            return "%s | %d nodes%s\n%s" % (self.activity(i), len(found), more, "\n".join(
                 found_line(n) + (" @%d,%d,%d,%d" % n["b"] if a.get("bounds") and n["ref"] else "") for n in found))
         q = (a.get("text") or "").lower()
         rows = [n for n in i.tree.nodes if (label(n) or n["click"]) and (not q or q in label(n).lower())]
