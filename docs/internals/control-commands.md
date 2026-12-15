@@ -288,8 +288,8 @@ that list the keys they know, as `mcp.py` did, add these two).
 A word without `KEY=` continues the value before it (`text=Add trip`), since the line is split at spaces; an unknown key,
 a key twice or an empty value is an `error:`. A Compose test tag reaches accessibility as a resource id only with
 testTagsAsResourceId; otherwise Compose lists it as extra data (`androidx.compose.ui.semantics.testTag`) and fills it only
-when asked with a non-null argument Bundle (`Node.testTag`). It answers on the main thread (no snapshot), so in test runs
-too. `Selector.parse`/`find` are the one place selectors are read and matched: `mcp.py`'s `selector` sends `ui find`.
+when asked with a non-null argument Bundle (`Node.testTag`). It answers in `Host`'s loop (no snapshot);
+not in test runs, whose shell has no `ui` (`AdbShell.testRunControl`). `Selector.parse`/`find` are the one place selectors are read and matched: `mcp.py`'s `selector` sends `ui find`.
 `ui-inspect-check.py` (tag with testTagsAsResourceId off, a view id), `ci-smoke.sh` (three same-label icons told apart
 by tag, `role`/`actions` in `nodes`), `mcp-check.py` (selectors in `nodes`, `tap`, `type`; an ambiguous one refused).
 `ctl.py apps|container PKG|erase PKG` lists, locates and deletes app data (erase refuses while an instance holds it),
