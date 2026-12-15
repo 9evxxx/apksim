@@ -51,10 +51,10 @@ apksim mcp --apps DIR [--apps DIR]... [--out DIR] [--max 2] [--window]
 |---|---|
 | `launch` | Launch an APK from `--apps` (`apk`, `options`, `window`, `fresh`, `record`) and return the first screen |
 | `instances`, `quit` | List running instances or stop one (`instance` is optional when only one runs) |
-| `tap` | Tap by element `ref` (`e3`), by `text` (exact or substring), or by `x, y` coordinates |
+| `tap` | Tap by element `ref` (`e3`), by `text` (exact or substring), by `selector` (`resId=fab`, `desc=Rename role=Button`: test tag, resource id, text, role, state), or by `x, y` coordinates |
 | `type`, `key`, `swipe`, `back`, `open_url` | Enter text (optionally tapping a target first), send keys, scroll by direction or coordinates, navigate back, or open deep links |
 | `device` | Switch `appearance`, `locale`, `fontscale`, `rotate`, `network`, `permission`, `timezone`, `animscale`, `bluetooth`, `device`, `lock`/`unlock`, `home`/`resume`, or `recreate` |
-| `nodes` | Read the current accessibility tree, optionally filtered by `text` or with `bounds` |
+| `nodes` | Read the current accessibility tree, optionally filtered by `text` or a `selector` (each match with its tag, role and actions), or with `bounds` |
 | `inspect` | Read the [UI hierarchy](ui-inspection.md) for layout questions: an outline of views and Compose layout nodes (`tree`, narrowed by `under`, `depth`, `text`), one node's details (`node`), the node at a point (`at`), composables' names and file:line (`names`), recomposition counts (`recompositions`) |
 | `screenshot` | Capture a PNG (default 640 px long side; `0` for full resolution) on demand |
 | `logcat`, `activity` | Read recent app logs (with optional `filter`/`lines`) or the foreground activity |

@@ -317,6 +317,14 @@ final class Inspect {
         if (a.length < 4) return "error: usage: ui at X Y";
         return InspectTree.hit(fresh(roots, width, height, activity, false), Math.round(Float.parseFloat(a[2])), Math.round(Float.parseFloat(a[3])), 16);
       }
+      case "find" -> {
+        try {
+          Selector s = Selector.parse(a, 2);
+          return s.json(s.find(AccessibleWindows.reported(roots)));
+        } catch (IllegalArgumentException e) {
+          return e.getMessage();
+        }
+      }
       case "node" -> {
         if (a.length < 3) return "error: usage: ui node ID (an id from ui tree: v12, c345)";
         return node(a[2], roots);
@@ -357,7 +365,7 @@ final class Inspect {
         return "{\"attributes\":\"" + a[2] + "\",\"note\":\"views inflated from now on record their XML attributes: `recreate` for the current screen\"}";
       }
       default -> {
-        return "error: usage: ui [rev | tree [all] [since=REV] [FILE] | node ID | at X Y | names on|off | recompositions on|off|reset | attributes on|off | stats [reset]]";
+        return "error: usage: ui [rev | tree [all] [since=REV] [FILE] | find SELECTOR [limit=N] | node ID | at X Y | names on|off | recompositions on|off|reset | attributes on|off | stats [reset]]";
       }
     }
   }

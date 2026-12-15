@@ -6,7 +6,7 @@ Usage: ui-inspect-check.py PORT [--file REMOTE LOCAL] [--minified]
 On a running test app (scripts/ci-smoke.sh starts one): the tree's shape (windows, views, Compose layout nodes, an
 AndroidView's views back under their layout node), XML provenance through <include> and <merge>, ids that stay the same
 across snapshots, `since` (unchanged, and no calls table twice), a tree fifty levels deep, the hit test over views and
-Compose, `ui node` for both, the join to `nodes tree ids`, composables' names and call sites after `ui names on` and `recreate`, recomposition
+Compose, `ui node` for both, `ui find` by test tag and by resource id, the join to `nodes tree ids`, composables' names and call sites after `ui names on` and `recreate`, recomposition
 counts after taps, their reset, views' XML attributes, and the launcher screen's lazy list after a fling.
 --file REMOTE LOCAL: the FILE form too, where REMOTE is the path as the instance sees it (in a container, /work/...)
 and LOCAL the same file from here.
@@ -180,6 +180,17 @@ def main():
     while deep is not None:
         deep, levels = deep["_parent"], levels + 1
     check(levels > 48, f"a tree some fifty levels deep is still JSON, with its deepest node in place ({levels} levels)")
+
+    # This screen has testTagsAsResourceId off: the tag comes as accessibility extra data, with no resource id.
+    tagged = ask("ui find testTag=inspect_count clickable=true")["nodes"]
+    check(len(tagged) == 1 and tagged[0]["id"] == count.get("a11y") and tagged[0].get("testTag") == "inspect_count"
+          and "resId" not in tagged[0] and tagged[0]["actions"] == ["click"], f"ui find: a Compose node by its test tag ({tagged})")
+    titled = ask("ui find resId=inspect_title text=inspect HEADER")["nodes"]
+    check(len(titled) == 1 and titled[0]["id"] == title.get("a11y") and titled[0]["role"] == "TextView"
+          and titled[0].get("text") == "Inspect header", f"ui find: a view by its resource id ({titled})")
+    cells = ask("ui find text=c limit=2")
+    check(cells["count"] == 8 and len(cells["nodes"]) == 2, f"ui find: count is every match, limit cuts the list ({cells['count']})")
+    check(say("ui find colour=red").startswith("error: unknown key"), "ui find: an unknown key is an error")
 
     still = ask(f"ui tree since={t['rev']}")
     check(still == {"rev": t["rev"], "unchanged": True}, f"`since` on a still screen answers unchanged ({str(still)[:80]})")

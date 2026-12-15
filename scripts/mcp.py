@@ -57,7 +57,7 @@ class Fail(Exception):
 
 ENTRY = re.compile(r"\s*;\s*(?=\[-?\d+,-?\d+,-?\d+,-?\d+\] |\s*$)")
 HEAD = re.compile(r"\[(-?\d+),(-?\d+),(-?\d+),(-?\d+)\] ?((?:(?:password-field|field|clickable|offscreen)(?: |$))*)(.*)", re.S)
-ATTR = re.compile(r'(text|hint|desc|id)="(.*?)"(?= (?:text|hint|desc|id)="|\s*$)', re.S)
+ATTR = re.compile(r'(text|hint|desc|id|role|actions)="(.*?)"(?= (?:text|hint|desc|id|role|actions)="|\s*$)', re.S)
 
 
 UNESC = re.compile(r"\\(.)")
@@ -90,7 +90,7 @@ def parse_nodes(raw):
             l, t, r, b = n["b"]
             inside = [c for c in labelled if c["b"][0] >= l and c["b"][1] >= t and c["b"][2] <= r and c["b"][3] <= b]
             if len(inside) == 1 and not inside[0]["click"]:
-                inside[0]["click"], inside[0]["tap"] = True, ((l + r) // 2, (t + b) // 2)
+                inside[0]["click"], inside[0]["tap"], inside[0]["box"] = True, ((l + r) // 2, (t + b) // 2), n["b"]
                 inside[0]["field"] = inside[0]["field"] or n["field"]
                 drop.add(i)
     return [n for i, n in enumerate(out) if i not in drop]
@@ -136,6 +136,14 @@ def inspect_line(n, depth, counts):
     if c:
         out += " recomposed %d, skipped %d" % (c[0], c[1])
     return out
+
+
+def found_line(n):
+    """One `ui find` match: its ref (or box when `nodes` folds it away), label, tag, role and actions."""
+    lab = n.get("text") or n.get("desc") or n.get("hint")
+    tag = n.get("testTag") or n.get("resId", "").rsplit("/", 1)[-1]
+    return " ".join(x for x in (n["ref"] or "@%d,%d,%d,%d" % n["b"], json.dumps(lab, ensure_ascii=False) if lab else "",
+                                "#" + tag if tag else "", n["role"], ",".join(n["actions"])) if x)
 
 
 def center(n):
@@ -593,10 +601,31 @@ class Server:
             raise Fail("%s is no longer on screen: call nodes" % ref)
         return min(same, key=lambda n: abs(n["b"][0] - old["b"][0]) + abs(n["b"][1] - old["b"][1]))
 
+    def select(self, i, sel):
+        """The on-screen nodes a selector names (the instance's `ui find`), each with its ref where the last answer has one."""
+        if not isinstance(sel, str) or not sel.strip() or any(ord(c) < 32 for c in sel):
+            raise Fail("selector: KEY=VALUE words, such as resId=fab or desc=Rename role=Button")
+        found = [n for n in json.loads(self.act(i, "ui find %s limit=50" % sel))["nodes"] if not n.get("offscreen")]
+        known = {}
+        for n in i.tree.nodes:
+            known[n["b"]] = n["ref"]
+            if "box" in n:
+                known.setdefault(n["box"], n["ref"])
+        for n in found:
+            n["b"] = tuple(n["bounds"])
+            n["ref"] = known.get(n["b"])
+        return found
+
     def find(self, i, a):
-        """The node a ref or text names, from the screen as it is now; text must name one (exact label first)."""
+        """The node a ref, selector or text names, from the screen as it is now; selector and text must name one."""
         if a.get("ref"):
             return self.resolve(i, a["ref"])
+        if a.get("selector"):
+            ex = self.select(i, a["selector"])
+            if len(ex) != 1:
+                raise Fail("no node matches %s: call nodes" % a["selector"] if not ex else "%d nodes match: narrow the selector or use a ref (%s)" % (
+                    len(ex), "; ".join(found_line(n) for n in ex[:6])))
+            return ex[0]
         want = a["text"].lower()
         cands = [n for n in self.nodes(i) if label(n)]
         ex = [n for n in cands if label(n).lower() == want] or [n for n in cands if want in label(n).lower()]
@@ -610,12 +639,12 @@ class Server:
 
     def tap_point(self, i, a):
         before = self.prepare(i)
-        if a.get("ref") or a.get("text"):
+        if a.get("ref") or a.get("text") or a.get("selector"):
             x, y = center(self.find(i, a))
         elif "x" in a and "y" in a:
             x, y = int(a["x"]), int(a["y"])
         else:
-            raise Fail("give ref, text, or x and y")
+            raise Fail("give ref, text, selector, or x and y")
         return before, x, y
 
     def t_tap(self, a):
@@ -630,8 +659,8 @@ class Server:
         if not isinstance(t, str) or not t or any(ord(c) < 32 for c in t):
             raise Fail("text: a non-empty string without control characters")
         before = self.prepare(i)
-        if a.get("ref") or a.get("tap_text"):
-            _, x, y = self.tap_point(i, {"ref": a.get("ref"), "text": a.get("tap_text"), "instance": i.id})
+        if a.get("ref") or a.get("tap_text") or a.get("selector"):
+            _, x, y = self.tap_point(i, {"ref": a.get("ref"), "text": a.get("tap_text"), "selector": a.get("selector"), "instance": i.id})
             self.act(i, "tap %d %d" % (x, y))
             self.settle(i)
         r = "ok"
@@ -704,6 +733,10 @@ class Server:
         i = self.get(a)
         self.settle(i)
         added, removed, changed = i.tree.update(self.nodes(i))
+        if a.get("selector"):
+            found = self.select(i, a["selector"])
+            return "%s | %d nodes\n%s" % (self.activity(i), len(found), "\n".join(
+                found_line(n) + (" @%d,%d,%d,%d" % n["b"] if a.get("bounds") and n["ref"] else "") for n in found))
         q = (a.get("text") or "").lower()
         rows = [n for n in i.tree.nodes if (label(n) or n["click"]) and (not q or q in label(n).lower())]
         bounds = a.get("bounds")
@@ -876,6 +909,8 @@ def S(props=None, req=()):
 
 
 STR, INT = {"type": "string"}, {"type": "integer"}
+SEL = {"type": "string", "description": "KEY=VALUE words, all must hold: text, textContains, desc, resId (testTag), role, "
+                                        "clickable, enabled, field (true|false). E.g. resId=fab, desc=Rename role=Button"}
 TOOLS = [
     ("launch", "Start an APK (headless). Answers with the screen's nodes.", {
         "type": "object", "required": ["apk"], "additionalProperties": False, "properties": {
@@ -884,9 +919,10 @@ TOOLS = [
             "record": {"type": "boolean", "description": "flight recorder on from the start"}}}),
     ("instances", "List instances.", S()),
     ("quit", "Stop an instance.", S()),
-    ("tap", "Tap a node by ref (e3), by text, or x,y. Answers with what changed on screen.", S(
-        {"ref": STR, "text": STR, "x": INT, "y": INT})),
-    ("type", "Type text (optionally tap ref/tap_text first to focus a field).", S({"text": STR, "ref": STR, "tap_text": STR}, ["text"])),
+    ("tap", "Tap a node by ref (e3), by text, by selector, or x,y. Answers with what changed on screen.", S(
+        {"ref": STR, "text": STR, "selector": SEL, "x": INT, "y": INT})),
+    ("type", "Type text (optionally tap ref/tap_text/selector first to focus a field).", S(
+        {"text": STR, "ref": STR, "tap_text": STR, "selector": SEL}, ["text"])),
     ("key", "Press a key (ENTER, DEL, TAB, ...).", S({"key": STR, "count": INT, "modifiers": {"type": "array", "items": STR}}, ["key"])),
     ("swipe", "Swipe by direction (up scrolls to later content; from the centre or a ref/text) or x1,y1,x2,y2.", S(
         {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]}, "ref": STR, "text": STR,
@@ -897,8 +933,8 @@ TOOLS = [
               "network online|offline|3g|lossy, permission allow|deny|grant NAME|revoke NAME|reset, timezone, animscale, "
               "bluetooth, device phone|tablet|..., lock, unlock, home, resume, recreate.", S(
         {"setting": {"type": "string", "enum": sorted(DEVICE)}, "value": STR}, ["setting"])),
-    ("nodes", "The screen as compact lines: ref \"label\" click|field. text filters by substring.", S(
-        {"text": STR, "bounds": {"type": "boolean"}})),
+    ("nodes", "The screen as compact lines: ref \"label\" click|field. text filters by substring; selector lists its "
+              "matches with #tag, role and actions.", S({"text": STR, "selector": SEL, "bounds": {"type": "boolean"}})),
     ("screenshot", "An image of the screen (downscaled to max_size px, 0 for full size).", S(
         {"max_size": INT, "save": {"type": "boolean", "description": "also keep the PNG in the output folder"}})),
     ("inspect", "The UI hierarchy for layout debugging, views and Compose layout nodes together (nodes is the short list "
