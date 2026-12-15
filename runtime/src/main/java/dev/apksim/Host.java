@@ -1383,6 +1383,7 @@ public class Host {
       if (top != null) top.pause();
       ActivityController<? extends Activity> c = Robolectric.buildActivity(cls, started);
       stack.push(c);
+      Restarts.beforeCreate(className, started);
       c.setup();
       // One that finished in onCreate (a redirect trampoline that started the real target and finished) never comes
       // up on a device, and the one below is not resumed for it: it gets the pending start's onNewIntent first. Resumed
@@ -1637,6 +1638,17 @@ public class Host {
         if (c == null) {
           if (forResult) {
             results.outside(requester, next);  // a picker, or cancelled
+          } else if (android.provider.Settings.ACTION_SETTINGS.equals(next.getAction()) && next.getPackage() == null) {
+            // Apps expect a system Settings activity. Give the user a way back when there is none.
+            System.err.println("[apksim] Android Settings is unavailable. Use locale fr-FR or launch with --locale fr-FR.");
+            if (requester != null && !requester.isFinishing() && !requester.isDestroyed()) {
+              new android.app.AlertDialog.Builder(requester, android.R.style.Theme_Material_Light_Dialog_Alert)
+                  .setTitle("Device settings")
+                  .setMessage("Android Settings is unavailable in this simulator. Use the simulator’s language control "
+                      + "or run locale fr-FR to change the language.")
+                  .setPositiveButton(android.R.string.ok, null)
+                  .show();
+            }
           } else if (!"android.content.pm.action.REQUEST_PERMISSIONS".equals(next.getAction()) && !DeviceControls.openOnHost(next)) {
             // (Permission requests go to a system activity that is not here; Permissions answers them instead.)
             System.err.println("[apksim] no activity for " + next);

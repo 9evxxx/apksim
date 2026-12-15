@@ -14,21 +14,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 /**
- * apksim://settings-intent: starts the system Settings screens an app's menu opens. Nothing here resolves them, so
- * startActivity throws ActivityNotFoundException, as on a device with no Settings app (issue 504): the app can catch
- * it. "settings: wifi=notfound, settings=notfound".
+ * apksim://settings-intent opens general Settings without a catch, like a device menu.
+ * Wi-Fi and package-scoped settings still have no handler. The app catches the exception there (issue 504).
  */
 class SettingsIntentActivity : androidx.activity.ComponentActivity() {
   override fun onCreate(savedInstanceState: android.os.Bundle?) {
     super.onCreate(savedInstanceState)
-    fun attempt(action: String): String =
+    fun attempt(intent: Intent): String =
       try {
-        startActivity(Intent(action))
+        startActivity(intent)
         "started"
       } catch (e: ActivityNotFoundException) {
         "notfound"
       }
-    val line = "settings: wifi=${attempt(Settings.ACTION_WIFI_SETTINGS)}, settings=${attempt(Settings.ACTION_SETTINGS)}"
+    val wifi = attempt(Intent(Settings.ACTION_WIFI_SETTINGS))
+    val scoped = attempt(Intent(Settings.ACTION_SETTINGS).setPackage("com.android.settings"))
+    val line = "settings: wifi=$wifi, scoped=$scoped"
+    if (savedInstanceState == null) startActivity(Intent(Settings.ACTION_SETTINGS))
     setContent {
       MaterialTheme {
         Surface(Modifier.fillMaxSize()) {
