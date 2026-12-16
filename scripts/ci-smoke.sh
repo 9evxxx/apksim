@@ -145,7 +145,7 @@ echo "Popup and Trace: $shown-> $tapped"
 # clickable nodes, as on a device: a ListView marks its rows so only while accessibility is on, normally never here, and the
 # crawler found nothing to tap in such menus (Nodes.listItem).
 drive 'open apksim://popup-trace' 'wait 2000' 'tap-text Open menu' 'wait 1000' >/dev/null
-rows="$(drive nodes | { grep -oE '\] clickable ; \[[0-9,]+\] text="Menu (alpha|beta)"' || true; } | wc -l | tr -d ' ')"
+rows="$(drive nodes | { grep -oE '\] clickable [^;]*; \[[0-9,]+\] text="Menu (alpha|beta)"' || true; } | wc -l | tr -d ' ')"
 drive 'tap-text Menu beta' 'wait 1000' >/dev/null
 chosen="$(drive nodes | grep -oE 'text="menu: [a-z]+"' || true)"
 drive back 'wait 500' >/dev/null
