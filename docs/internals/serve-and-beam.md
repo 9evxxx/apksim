@@ -15,6 +15,36 @@ on its own thread; `redraw` makes the Host draw one for a new subscriber), or as
 (`codec=h264`, sent by the page when WebCodecs decodes it) and the instance has an encoder (VideoToolbox; OpenH264
 in the image: "Linux encoder" below), answered `c h264`/`c jpeg`: no reordering, keyframes only at the start, a size change or a `key`
 request, and a still screen encoded twice more to sharpen it; `--bitrate` (4000 kbps), `--codec jpeg` turns it off.
+With `still=1` (the page asks when it decodes H.264 and has `createImageBitmap`; `?still=0` off) serve asks the stream
+`... h264 KBPS still bars`, and after the second refinement `FrameStream.Stills` sends the same pixels once more as a
+PNG flagged 2 at offset 20 (a lossless 4:4:4 picture of the settled screen, cropped to the video's even size and
+sent with its header, so an odd-sized screen does not resize the page's canvas twice per settle; its own thread, nice
+10 on Linux, which ends once no subscriber asks and nothing is pending and is started again by the next `post`; a job
+that throws, an OutOfMemoryError in `Bitmap.createBitmap` say, loses that still only and is logged once; the previous
+one reused when the pixels and size are the same, dropped when an H.264 frame went out meanwhile or the subscriber is
+behind). Outside the chain everywhere: `Session.readFrames` queues it only when the tab asked (`tabStill`, set again by
+a rejoin's `still` param, under the session's lock once the hold's token matched) and nothing waits, else puts it aside
+(`asideStill`, queued by `acked` once nothing waits: a still dropped there leaves the screen at its H.264 version until
+the next change), a newer frame removes it, its ack skips the pacer and the ack round trips (`flying`'s third value;
+acks are not matched to frames, so a still's ack that comes before an earlier video frame's takes that frame's entry:
+the counts stay right and the pacer sees one sample early, left as is), it is not in `framesSent` or the frame interval (`stillsSent`, `stillsDropped` in `s`);
+`Viewers.Viewer.offerStill` only to a viewer that asked (put aside likewise), never setting or clearing `needKey`; serve.html's `onStill`
+and compare.html's `stillFrame` draw it only if no video frame came meanwhile, once the decoder is empty or, past
+`STILL_WAIT_MS` (150), at once, the frames still in the decoder (all older: `seq <= stillSeq`) then not drawn when
+they come out, never touching the decoder or `needKey`; `apksimStats()` has `stillsIn`, `stillsDropped`,
+`stillsFailed` (logged) and `stillsWaited`. An early run of `still-page-check.py` failed once in eight (the still
+page's canvas at its H.264 version, 44.7 dB): with these counters, 37 runs later (12 before the wait's cap, 25 after)
+all passed with no still dropped, failed or waiting on the decoder, so the decoder never held a frame there. The likely
+cause was the check, which read the canvas a fixed 3 s after the first still: the test app's first screen changes
+again ~0.5 s after it settles (a second still follows), and on a busy machine the read could fall between that
+change's video and its still (the H.264 page read 44.73 dB once and 44.07 dB otherwise: two states). It now waits until
+the page's counts and canvas have not changed for 1.5 s. Formats measured (docs/serve.md "Stream"): PNG beat Skia's lossless WebP in size at the same
+speed; lossy WebP is 4:2:0. Checks: `scripts/still-frame-check.py PORT` (an instance: PNG == `shot`, deltas after,
+none for a stream that did not ask; ci-smoke's app part), `serve-check.py`'s `check_still` and its no-still assertion,
+`share-check.py` (a viewer that asks gets one, one that did not none), `scripts/still-page-check.py URL` (Chrome: the
+canvas == `shot`; Mac, not CI). Not done: JPEG streams (no flag byte; a JPEG page could take a PNG by its magic), and
+`viewport`'s k = 2 is kept (a still is at the encoded size: with the canvas shown at half size or less in device
+pixels, the pixels it drops are not on screen anyway).
 Serve relays frames with at most two in flight per tab (the page acknowledges each one decoded and shows it at its
 next display refresh, from a queue of at most two, pacing the instance to that display with `vsync`; with H.264 a tab that
 falls behind drops to the next keyframe, which serve asks for; when that repeats, the tab decoding slower than the app

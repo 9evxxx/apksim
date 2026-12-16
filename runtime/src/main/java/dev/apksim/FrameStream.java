@@ -26,7 +26,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *
  * <p>Wire format, per frame: int32 length of what follows, then int32 width, int32 height, int64 the present time in
  * epoch microseconds, int32 encode time in microseconds, and the JPEG; for H.264, a byte (1 for a keyframe, else 0)
- * and the access unit in Annex B. Big-endian. A `viewport W H` line (the size the tab shows the stream at) makes the
+ * and the access unit in Annex B, or, only for a subscriber that asked with `still`, 2 and a PNG of the settled screen
+ * ({@link Stills}). Big-endian. A `viewport W H` line (the size the tab shows the stream at) makes the
  * frames smaller than the device's (see {@link #setViewport}); the header's width and height are then the frame's own
  * in their lower 16 bits and the device's in their upper 16 ({@link #sized}).
  */
@@ -250,9 +251,10 @@ final class FrameStream {
    * frame at once (`redraw`), so a still screen is sent too. With h264 (only when {@link #h264Available}), the stream
    * is H.264 at about kbps kilobits a second. With bars, the system bars are drawn into the frames.
    */
-  static void serve(java.io.InputStream in, OutputStream out, int quality, boolean h264, int kbps, boolean bars)
-      throws InterruptedException {
-    Subscriber s = new Subscriber(new DataOutputStream(new java.io.BufferedOutputStream(out, 1 << 16)), h264, bars);
+  static void serve(java.io.InputStream in, OutputStream out, int quality, boolean h264, int kbps, boolean bars,
+      boolean still) throws InterruptedException {
+    Subscriber s = new Subscriber(new DataOutputStream(new java.io.BufferedOutputStream(out, 1 << 16)), h264, bars,
+        h264 && still);
     // The reader sends nothing more but `key` lines (H.264: a keyframe, please): its end of the stream is how a still
     // screen learns it went away.
     Thread eof = new Thread(() -> {
@@ -304,6 +306,7 @@ final class FrameStream {
           for (Subscriber o : SUBSCRIBERS) o.needsFrame = true;
         }
         recomputePace();  // its pace goes with it
+        if (s.still && !wantsStill()) Stills.release();
         SimWindow.closeHides(!SUBSCRIBERS.isEmpty());
         wake = true;  // the encoder lets go of an H.264 encoder no one needs any more
         LOCK.notifyAll();
@@ -512,7 +515,15 @@ final class FrameStream {
           boolean small = ek > 1;
           Frame f = new Frame(unit, sized(video.width, w, small), sized(video.height, h, small), micros, encodeMicros,
               unit[0] == 1);
+          long seq = ++videoSeq;  // before the offers: a still encoded from older pixels is no longer offered
           for (Subscriber s : SUBSCRIBERS) if (s.h264) s.offer(f);
+          // The screen has settled: this was the last refinement of a still screen, so no H.264 frame of it follows.
+          // One lossless picture of exactly these pixels (bars included, at the encoded size) goes to the subscribers
+          // that asked, encoded on its own thread so the next motion frame never waits for it. At the video frame's
+          // size and header (an odd width or height cropped as the encoder crops it).
+          if (refines == REFINES && wantsStill()) {
+            Stills.post(pix, ew, eh, f.w(), f.h(), micros, seq);
+          }
         }
       } else if (video != null) {
         video.close();
@@ -540,6 +551,212 @@ final class FrameStream {
     return scaled ? frame | device << 16 : frame;
   }
 
+  /**
+   * H.264 frames offered so far: a still frame is offered only while this is still the count it was made at. Written by
+   * the encoder thread only.
+   */
+  private static volatile long videoSeq;
+
+  private static boolean wantsStill() {
+    for (Subscriber s : SUBSCRIBERS) if (s.still) return true;
+    return false;
+  }
+
+  /**
+   * Still frames (`stream ... h264 KBPS still`, apksim serve's tabs that can show them): once a screen has settled (the
+   * last H.264 refinement of it is encoded) the same pixels go once more, losslessly, as an image (flag 2 at offset 20,
+   * then the image file). H.264 here is 4:2:0 (and on Linux OpenH264's Constrained Baseline at a few Mbps): colored
+   * 1 px text and lines come out soft and tinted; the still is exactly the screen. One thread, one job at a time, the
+   * newest replacing one not started: the encoder thread only copies the pixels. The thread ends once no subscriber
+   * wants stills and nothing is pending (its buffers with it), and post starts another.
+   */
+  static final class Stills {
+    private static final Object JOBS = new Object();
+
+    /** One screen to send: w x h BGRA (the video's even size), the header's width and height, its time and seq. */
+    private record Job(byte[] pix, int w, int h, int headerW, int headerH, long micros, long seq) {}
+
+    private static Job pending;  // guarded by JOBS: the newest screen to send, null when none
+    private static byte[] spare;  // guarded by JOBS: the buffer to copy into next (one is pending, one encoding)
+    private static Thread thread;  // guarded by JOBS
+    /**
+     * Guarded by JOBS: the last still's pixels (and size) and its encoding, which a screen settling again unchanged (a
+     * keyframe asked of a still screen, a viewer joining) reuses rather than encoding again.
+     */
+    private static byte[] lastPixels;
+    private static int lastW, lastH;
+    private static byte[] lastImage;
+    private static int lastEncodeMicros;
+    private static boolean failedOnce;  // the still thread only: a failure is logged once
+
+    /** The last subscriber that asked for stills went: their buffers go too, and the thread ends. */
+    static void release() {
+      synchronized (JOBS) {
+        pending = null;
+        spare = lastPixels = lastImage = null;
+        JOBS.notifyAll();
+      }
+    }
+
+    private Stills() {}
+
+    /**
+     * From the encoder thread: pix (stride w * 4 BGRA) is copied, cropped to the even size the H.264 encoder encodes
+     * (the still's size is the video frame's: a page resizing its canvas between them would clear it), so the caller
+     * may reuse it at once. headerW and headerH are the video frame's header's.
+     */
+    static void post(byte[] pix, int w, int h, int headerW, int headerH, long micros, long seq) {
+      int cw = w & ~1, ch = h & ~1;
+      synchronized (JOBS) {
+        byte[] b = spare != null && spare.length == cw * ch * 4 ? spare : new byte[cw * ch * 4];
+        spare = pending != null ? pending.pix : null;
+        if (cw == w) {
+          System.arraycopy(pix, 0, b, 0, b.length);
+        } else {
+          for (int y = 0; y < ch; y++) System.arraycopy(pix, y * w * 4, b, y * cw * 4, cw * 4);
+        }
+        pending = new Job(b, cw, ch, headerW, headerH, micros, seq);
+        if (thread == null) {
+          thread = new Thread(Stills::loop, "apksim-frame-still");
+          thread.setDaemon(true);
+          thread.start();
+        }
+        JOBS.notifyAll();
+      }
+    }
+
+    /**
+     * Linux: this thread's nice value raised to 10, so that on a container's one or two cores a still being encoded
+     * (~30-45 ms of CPU) gives way to the next motion frame rather than sharing the core with it. With one core and a
+     * tap just as a still's encode starts, the slowest tap-to-frame of 60 was 50 ms with stills at the default
+     * priority (16 ms without stills), 15 ms with this. On Linux the nice value is a thread's own (setpriority on the
+     * calling thread); the Mac's would be the whole process's, and there the threads a person waits for are raised
+     * instead (ThreadQos).
+     */
+    private static void lowerPriority() {
+      if (HostOs.MAC) return;
+      try {
+        java.lang.foreign.Linker l = java.lang.foreign.Linker.nativeLinker();
+        java.lang.invoke.MethodHandle set = l.downcallHandle(l.defaultLookup().find("setpriority").orElseThrow(),
+            java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.JAVA_INT));
+        int unused = (int) set.invokeExact(0, 0, 10);  // PRIO_PROCESS, the calling thread
+      } catch (Throwable e) {
+        // left at the default priority
+      }
+    }
+
+    /**
+     * The newest job, waiting for one; null once no subscriber wants stills and none is pending (the thread then ends,
+     * cleared here under the lock, so a post after it starts another).
+     */
+    private static Job next() {
+      synchronized (JOBS) {
+        while (pending == null) {
+          if (!wantsStill()) {
+            thread = null;
+            return null;
+          }
+          try {
+            JOBS.wait();
+          } catch (InterruptedException e) {
+            thread = null;
+            return null;
+          }
+        }
+        Job j = pending;
+        pending = null;
+        return j;
+      }
+    }
+
+    private static void loop() {
+      lowerPriority();
+      try {
+        while (one()) {
+          // one job at a time; nothing of the last one is held while the next is awaited
+        }
+      } finally {
+        // An error thrown outside a job: the next post starts another thread.
+        synchronized (JOBS) {
+          if (thread == Thread.currentThread()) thread = null;
+        }
+      }
+    }
+
+    /** Waits for the next job and sends it: false once the thread is to end. */
+    private static boolean one() {
+      Job j = next();
+      if (j == null) return false;
+      try {
+        send(j);
+      } catch (Throwable e) {
+        // An encode that failed (out of memory for the bitmap, say) loses that still only: the screen stays at its
+        // H.264 version until the next one. Logged once.
+        if (!failedOnce) {
+          failedOnce = true;
+          System.err.println("[apksim] still frame failed (" + j.w + "x" + j.h + "): " + e);
+        }
+      }
+      synchronized (JOBS) {
+        if (spare == null && wantsStill()) spare = j.pix;  // the next copy goes into it
+      }
+      return true;
+    }
+
+    /** Encodes one job (or reuses the last encoding of the same pixels) and offers it, if it is still the newest. */
+    private static void send(Job j) {
+      if (j.seq != videoSeq || !wantsStill()) return;
+      byte[] seen, seenImage;
+      int seenMicros;
+      synchronized (JOBS) {
+        seen = lastW == j.w && lastH == j.h ? lastPixels : null;
+        seenImage = lastImage;
+        seenMicros = lastEncodeMicros;
+      }
+      byte[] image;
+      int encodeMicros;
+      if (seen != null && seenImage != null && Arrays.equals(seen, j.pix)) {
+        image = seenImage;
+        encodeMicros = seenMicros;
+      } else {
+        long t0 = System.nanoTime();
+        // A bitmap for each still (they are seconds apart): its native pixels go at once, not when HotSpot collects.
+        Bitmap bitmap = Bitmap.createBitmap(j.w, j.h, Bitmap.Config.ARGB_8888);
+        // A buffer for each still too, rather than 1 MB kept between them.
+        ByteArrayOutputStream out = new ByteArrayOutputStream(j.w * j.h / 2 + 1024);
+        try {
+          bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(j.pix, 0, j.w * j.h * 4));
+          // Opaque, as the video is (H.264 has no alpha): an RGB PNG, ~8% smaller than RGBA, and drawn over the canvas
+          // rather than blended with the frame before it.
+          bitmap.setHasAlpha(false);
+          out.write(2);  // the flag byte: a still frame
+          // PNG: lossless, and smaller than Skia's lossless WebP on every screen measured (docs/serve.md "Still
+          // frames": 91-128 KB against 145-163 KB for the test app's, encoded in about the same 25-45 ms); lossy WebP
+          // is 4:2:0 like the video, which is what a still is for not to be.
+          bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+        } finally {
+          bitmap.recycle();
+        }
+        image = out.toByteArray();
+        encodeMicros = (int) ((System.nanoTime() - t0) / 1000);
+        synchronized (JOBS) {
+          if (!wantsStill()) return;  // released meanwhile: nothing kept
+          byte[] keep = lastPixels != null && lastPixels.length == j.pix.length ? lastPixels : new byte[j.pix.length];
+          System.arraycopy(j.pix, 0, keep, 0, j.pix.length);
+          lastPixels = keep;
+          lastW = j.w;
+          lastH = j.h;
+          lastImage = image;
+          lastEncodeMicros = encodeMicros;
+        }
+      }
+      Frame f = new Frame(image, j.headerW, j.headerH, j.micros, encodeMicros, false);
+      for (Subscriber s : SUBSCRIBERS) if (s.still) s.offerStill(f, j.seq);
+    }
+  }
+
   private static boolean hasCodec(boolean h264) {
     for (Subscriber s : SUBSCRIBERS) if (s.h264 == h264) return true;
     return false;
@@ -563,6 +780,8 @@ final class FrameStream {
     private final DataOutputStream out;
     final boolean h264;
     final boolean bars;
+    /** H.264 only: this subscriber asked for still frames (`still`); one that did not never gets one. */
+    final boolean still;
     private final ArrayDeque<Frame> queue = new ArrayDeque<>();  // guarded by this
     private boolean waitKey = true;  // H.264: dropping frames until a keyframe; guarded by this
     private boolean closed;  // guarded by this
@@ -574,10 +793,11 @@ final class FrameStream {
     int viewW;
     int viewH;
 
-    Subscriber(DataOutputStream out, boolean h264, boolean bars) {
+    Subscriber(DataOutputStream out, boolean h264, boolean bars, boolean still) {
       this.out = out;
       this.h264 = h264;
       this.bars = bars;
+      this.still = still;
     }
 
     synchronized void close() {
@@ -587,6 +807,20 @@ final class FrameStream {
 
     void askKey() {
       wantKey();
+    }
+
+    /**
+     * A still frame (flag 2), unless an H.264 frame was offered since its pixels were encoded (seq: then it would draw
+     * over newer content) or this subscriber is behind (frames still queued, or waiting for a keyframe): it is never
+     * queued behind video, and dropping it costs nothing (the H.264 frame before it shows the same screen). It neither
+     * starts nor ends a wait for a keyframe. Checked under this subscriber's lock, against the count the encoder raises
+     * before it offers a frame: a video frame offered after the check is queued behind the still, and drawn over it.
+     */
+    synchronized boolean offerStill(Frame f, long seq) {
+      if (closed || waitKey || !queue.isEmpty() || seq != videoSeq) return false;
+      queue.add(f);
+      notifyAll();
+      return true;
     }
 
     synchronized void offer(Frame f) {
