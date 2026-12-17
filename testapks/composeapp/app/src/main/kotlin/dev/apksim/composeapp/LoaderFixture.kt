@@ -17,6 +17,10 @@ object LoaderFixture {
   /** Bionic-only fortified stdio/unistd calls, h_errno and ATrace, on a file in [dir] (a writable folder). */
   external fun bionicExtras(dir: String): String
 
+  external fun stackArgs(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int): Int
+
+  external fun load(loader: ClassLoader, name: String): Class<*>
+
   /** A nested type, so an overload's long JNI name spells its '$' as _00024. */
   interface Callback
 

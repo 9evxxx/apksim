@@ -45,6 +45,28 @@ class NativeLoaderTest {
     }
   }
 
+  @Test fun nativeEntryRebuildsStackArguments() {
+    assertEquals(-41, LoaderFixture.stackArgs(1, 2, 3, 4, 5, 6, -7, 8))
+  }
+
+  @Test fun tailCallFromNativeToClassLoader() {
+    val app = LoaderFixture::class.java
+    val loader = app.classLoader!!
+    assertEquals(app, LoaderFixture.load(loader, app.name))
+    assertThrows(ClassNotFoundException::class.java) { LoaderFixture.load(loader, "missing.NoSuchClass") }
+    val custom = object : ClassLoader(loader) {
+      override fun loadClass(name: String, resolve: Boolean): Class<*> =
+        if (name == "my/alias") app else super.loadClass(name, resolve)
+    }
+    assertEquals(app, LoaderFixture.load(custom, "my/alias"))
+    // Linux uses HotSpot's class loader directly, which only accepts binary names.
+    if (mac) {
+      assertEquals(String::class.java, LoaderFixture.load(loader, "java/lang/String"))
+      assertEquals(ByteArray::class.java, LoaderFixture.load(loader, "[B"))
+      assertEquals(Array<String>::class.java, LoaderFixture.load(loader, "[Ljava/lang/String;"))
+    }
+  }
+
   @Test fun stackGuardIsStableOnEveryThread() = assertEquals("ok", LoaderFixture.check("stackGuard"))
 
   @Test fun threadLocalsArePerThreadAndKeepRegisters() = assertEquals("ok", LoaderFixture.check("tls"))

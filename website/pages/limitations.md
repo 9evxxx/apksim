@@ -46,6 +46,10 @@ Libraries must match the host CPU (`arm64-v8a` on Apple Silicon & arm64 Linux; `
 </div>
 <div class="sim-card" markdown>
 <div class="sim-card-label">Native graphics &amp; C shim</div>
+**JNI class names**
+
+On macOS, native code calling the app loader's `loadClass` through `CallObjectMethod` or `CallObjectMethodV` can pass slash-separated names such as `java/lang/String` and array descriptors such as `[B`. Use binary names such as `java.lang.String` with `loadClass` on Linux or with `CallObjectMethodA`. JNI's `FindClass` accepts slash-separated names and array descriptors on both hosts.
+
 **Partial bionic &amp; native stubs**
 
 `libjnigraphics` (`AndroidBitmap_*`) works (no hardware bitmaps), and so do libandroid's asset calls (`AAssetManager_*`, `AAsset_*`), which read the APK's assets. Native GLES, OpenSL ES, and AAudio are stubbed — Java `AudioTrack` plays audio, and offscreen GLES works in test runs, but native GLES does not present to the window. Unsupported libc symbols log their name when called.

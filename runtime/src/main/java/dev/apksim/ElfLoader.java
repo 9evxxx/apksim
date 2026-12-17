@@ -18,6 +18,15 @@ final class ElfLoader {
 
   private ElfLoader() {}
 
+  // Called by the Mac JNI bridge. ART looks up loaded types by descriptor, so native callers also
+  // pass slashed names and array descriptors. Leave a custom loader's dispatch and arguments alone.
+  private static Class<?> loadFromNative(ClassLoader loader, String name) throws ClassNotFoundException {
+    if (loader == ElfLoader.class.getClassLoader() && name != null && (name.startsWith("[") || name.indexOf('/') >= 0)) {
+      return Class.forName(name.replace('/', '.'), false, loader);
+    }
+    return loader.loadClass(name);
+  }
+
   /** The folder the APK's libraries were extracted to, once per process. */
   private static Path filesDir;
 
