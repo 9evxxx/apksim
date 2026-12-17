@@ -5,6 +5,7 @@
 #include <jni.h>
 #include <jvmti.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -17,6 +18,8 @@ double aapcs_fp(void *v);
 const struct JNINativeInterface_ *jni_orig;
 static jvmtiEnv *jvmti;
 static JavaVM *vm;
+static jmethodID load_class, load_from_elf;
+static jclass elf_loader;
 
 // Indices into the JNI table (Java SE spec). Each family is {variadic, V, A} for ten return types.
 enum { NEW_OBJECT = 28, CALL_METHOD = 34, CALL_NONVIRTUAL = 64, CALL_STATIC = 114, FAMILY_SIZE = 30 };
@@ -135,6 +138,9 @@ uint64_t jni_from_elf(int idx, Saved *r, char *overflow) {
   }
   jvalue args[MAX_ARGS];
   fill_args(mid, &local, args, MAX_ARGS);
+  if (family == CALL_METHOD && offset < 2 && mid == load_class) {
+    return (uint64_t)jni_orig->CallStaticObjectMethod(env, elf_loader, load_from_elf, (jobject)r->x[1], args[0].l);
+  }
   void *a_fn = table[idx - offset % 3 + 2];
   if (family == NEW_OBJECT) {
     return (uint64_t)((jobject(*)(JNIEnv *, jclass, jmethodID, const jvalue *))a_fn)(env, (jclass)r->x[1], mid, args);
@@ -175,10 +181,12 @@ uint64_t jni_from_elf(int idx, Saved *r, char *overflow) {
 // original function with every register intact, so the host's own native code is unaffected.
 __asm__(
     ".text\n.p2align 2\n_jni_common:\n"
+    // An ELF native tail-calling JNI has already restored its caller's LR. Our entry stub put it here.
+    "  adrp x9, _jt_return@PAGE\n  add x9, x9, _jt_return@PAGEOFF\n  cmp lr, x9\n  b.eq 2f\n"
     "  adrp x9, _elf_arena_lo@PAGE\n  ldr x9, [x9, _elf_arena_lo@PAGEOFF]\n"
     "  adrp x10, _elf_arena_hi@PAGE\n  ldr x10, [x10, _elf_arena_hi@PAGEOFF]\n"
     "  cmp lr, x9\n  b.lo 1f\n  cmp lr, x10\n  b.hs 1f\n"
-    "  sub sp, sp, #208\n  stp x29, x30, [sp, #192]\n  add x29, sp, #192\n"
+    "2:\n  sub sp, sp, #208\n  stp x29, x30, [sp, #192]\n  add x29, sp, #192\n"
     "  stp x0, x1, [sp, #0]\n  stp x2, x3, [sp, #16]\n  stp x4, x5, [sp, #32]\n  stp x6, x7, [sp, #48]\n"
     "  stp q0, q1, [sp, #64]\n  stp q2, q3, [sp, #96]\n  stp q4, q5, [sp, #128]\n  stp q6, q7, [sp, #160]\n"
     "  mov x0, x16\n  mov x1, sp\n  add x2, sp, #208\n  bl _jni_from_elf\n"
@@ -193,13 +201,17 @@ extern char jni_stubs[];
 
 // The JVM calls a native method with Apple's arm64 convention and ELF code expects AAPCS64's. They agree
 // on registers but not on arguments that spill to the stack: Apple packs them at their natural size and
-// alignment, AAPCS64 gives each an 8-byte slot. A method whose stack arguments differ gets a trampoline
-// that rebuilds them; for example libwebrtc's JavaI420Buffer.nativeCropAndScaleI420 (19 arguments)
+// alignment, AAPCS64 gives each an 8-byte slot. Every entry gets a trampoline to identify tail calls back
+// into JNI. It also rebuilds stack arguments; for example libwebrtc's JavaI420Buffer.nativeCropAndScaleI420 (19 arguments)
 // otherwise read garbage after the eighth and crashed.
-#define MAX_TRAMPOLINES 512
+#define MAX_TRAMPOLINES 16384
+#define STR_IMPL(x) #x
+#define STR(x) STR_IMPL(x)
 typedef struct { void *target; int count; uint8_t size[48], sign[48]; } Layout;
 static Layout layouts[MAX_TRAMPOLINES];
-static int layout_count;
+static pthread_mutex_t layout_lock = PTHREAD_MUTEX_INITIALIZER;
+// Most methods have no stack arguments. Jump straight to their target without spilling registers.
+void *jt_direct[MAX_TRAMPOLINES];
 
 uint64_t jt_stack_bytes(long slot) { return ((uint64_t)layouts[slot].count * 8 + 15) & ~15UL; }
 
@@ -223,7 +235,9 @@ void *jt_fill(long slot, const char *apple, uint64_t *dst) {
 
 __asm__(
     ".text\n.p2align 2\n_jt_common:\n"
-    "  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  sub sp, sp, #192\n"
+    "  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n"
+    "  adrp x17, _jt_direct@PAGE\n  add x17, x17, _jt_direct@PAGEOFF\n"
+    "  ldr x17, [x17, x16, lsl #3]\n  cbnz x17, 1f\n  sub sp, sp, #192\n"
     "  stp x0, x1, [sp, #0]\n  stp x2, x3, [sp, #16]\n  stp x4, x5, [sp, #32]\n  stp x6, x7, [sp, #48]\n"
     "  stp q0, q1, [sp, #64]\n  stp q2, q3, [sp, #96]\n  stp q4, q5, [sp, #128]\n  stp q6, q7, [sp, #160]\n"
     "  stp x16, x17, [sp, #-16]!\n  mov x0, x16\n  bl _jt_stack_bytes\n  ldp x16, x17, [sp], #16\n"
@@ -231,15 +245,14 @@ __asm__(
     "  sub x17, x29, #192\n"
     "  ldp x0, x1, [x17, #0]\n  ldp x2, x3, [x17, #16]\n  ldp x4, x5, [x17, #32]\n  ldp x6, x7, [x17, #48]\n"
     "  ldp q0, q1, [x17, #64]\n  ldp q2, q3, [x17, #96]\n  ldp q4, q5, [x17, #128]\n  ldp q6, q7, [x17, #160]\n"
-    "  blr x16\n  mov sp, x29\n  ldp x29, x30, [sp], #16\n  ret\n"
+    "  mov x17, x16\n1:\n  blr x17\n_jt_return:\n  mov sp, x29\n  ldp x29, x30, [sp], #16\n  ret\n"
     ".p2align 2\n.globl _jt_stubs\n_jt_stubs:\n"
-    ".set i, 0\n.rept 512\n  mov x16, #i\n  b _jt_common\n.set i, i+1\n.endr\n");
+    ".set i, 0\n.rept " STR(MAX_TRAMPOLINES) "\n  mov x16, #i\n  b _jt_common\n.set i, i+1\n.endr\n");
 extern char jt_stubs[];
 
-// [target] itself when the two conventions put this signature's arguments in the same places.
 static void *native_entry(const char *sig, void *target) {
   if (!sig || !target) return target;
-  int gp = 2, fp = 0, n = 0, differs = 0;  // JNIEnv* and the class or receiver come first.
+  int gp = 2, fp = 0, n = 0;  // JNIEnv* and the class or receiver come first.
   uint8_t size[48], sign[48];
   for (const char *p = sig + 1; *p && *p != ')'; p++) {
     int isfp = 0, sz = 8, sg = 0;
@@ -263,20 +276,32 @@ static void *native_entry(const char *sig, void *target) {
     if (n == 48) return target;
     size[n] = (uint8_t)sz;
     sign[n] = (uint8_t)sg;
-    if (sz != 8) differs = 1;
     n++;
   }
-  if (!differs) return target;
-  if (layout_count == MAX_TRAMPOLINES) {
-    fprintf(stderr, "[apksim] out of native trampolines; %s keeps the host convention\n", sig);
-    return target;
+  // Repeated System.loadLibrary calls rebind exports. Reuse the stub for the same target and stack
+  // layout. Slots are never rewritten once published: another thread can be inside one at registration.
+  unsigned slot = ((uintptr_t)target >> 2) % MAX_TRAMPOLINES;
+  pthread_mutex_lock(&layout_lock);
+  for (unsigned i = 0; i < MAX_TRAMPOLINES; i++, slot = (slot + 1) % MAX_TRAMPOLINES) {
+    Layout *l = &layouts[slot];
+    if (!jt_direct[slot] && !l->target) {
+      if (!n) {
+        jt_direct[slot] = target;
+      } else {
+        l->target = target;
+        l->count = n;
+        memcpy(l->size, size, (size_t)n);
+        memcpy(l->sign, sign, (size_t)n);
+      }
+    } else if (n ? l->target != target || l->count != n || memcmp(l->size, size, n) || memcmp(l->sign, sign, n)
+                 : jt_direct[slot] != target) {
+      continue;
+    }
+    pthread_mutex_unlock(&layout_lock);
+    return jt_stubs + 8 * slot;
   }
-  Layout *l = &layouts[layout_count];
-  l->target = target;
-  l->count = n;
-  memcpy(l->size, size, (size_t)n);
-  memcpy(l->sign, sign, (size_t)n);
-  return jt_stubs + 8 * layout_count++;
+  pthread_mutex_unlock(&layout_lock);
+  return NULL;
 }
 
 // RegisterNatives from ELF code (JNI_OnLoad): methods implemented in the ELF arena get the same trampolines.
@@ -285,14 +310,21 @@ static jint s_register_natives(JNIEnv *env, jclass c, const JNINativeMethod *met
   for (jint i = 0; i < n; i++) {
     copy[i] = methods[i];
     uintptr_t f = (uintptr_t)methods[i].fnPtr;
-    if (f >= elf_arena_lo && f < elf_arena_hi) copy[i].fnPtr = native_entry(methods[i].signature, methods[i].fnPtr);
+    if (f >= elf_arena_lo && f < elf_arena_hi) {
+      copy[i].fnPtr = native_entry(methods[i].signature, methods[i].fnPtr);
+      if (!copy[i].fnPtr) {
+        free(copy);
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/UnsatisfiedLinkError"), "out of native JNI trampolines");
+        return JNI_ERR;
+      }
+    }
   }
   jint r = jni_orig->RegisterNatives(env, c, copy, n);
   free(copy);
   return r;
 }
 
-static void install_table(JNIEnv *env) {
+static void install_table(JNIEnv *env, jclass cls) {
   static int done;
   if (done) return;
   done = 1;
@@ -301,6 +333,10 @@ static void install_table(JNIEnv *env) {
   jniNativeInterface *orig = NULL;
   (*jvmti)->GetJNIFunctionTable(jvmti, &orig);
   jni_orig = orig;
+  elf_loader = (*env)->NewGlobalRef(env, cls);
+  load_from_elf = (*env)->GetStaticMethodID(env, cls, "loadFromNative", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;");
+  jclass loader = (*env)->FindClass(env, "java/lang/ClassLoader");
+  load_class = (*env)->GetMethodID(env, loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
   jniNativeInterface *copy = malloc(sizeof *copy);
   memcpy(copy, orig, sizeof *copy);
   void **slots = (void **)copy;
@@ -329,7 +365,7 @@ JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetMoveSharedData(JNIEnv 
 }
 
 JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir) {
-  install_table(env);
+  install_table(env, c);
   jnigraphics_init(env);
   assets_init(env);
   alooper_init(env);
@@ -405,7 +441,7 @@ JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeBind(JNIEnv *env, jclass 
   const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
   const char *sig = (*env)->GetStringUTFChars(env, jsig, NULL);
   const char *sym = (*env)->GetStringUTFChars(env, jsym, NULL);
-  JNINativeMethod method = {(char *)name, (char *)sig, native_entry(sig, elf_find((Module *)handle, sym))};
+  JNINativeMethod method = {(char *)name, (char *)sig, elf_find((Module *)handle, sym)};
   (*env)->RegisterNatives(env, target, &method, 1);
   (*env)->ReleaseStringUTFChars(env, jname, name);
   (*env)->ReleaseStringUTFChars(env, jsig, sig);

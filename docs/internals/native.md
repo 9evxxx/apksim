@@ -31,6 +31,16 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   varargs slots and RegisterNatives (`jnibridge.c`), so `IsAssignableFrom(clazz1, clazz2)` is HotSpot's, and right: "can
   clazz1 be cast to clazz2", as ART's `c2->IsAssignableFrom(c1)` (issue 812 read it the other way round);
   `loaderfixture.c` `assignable` / `NativeLoaderTest.isAssignableFromFollowsTheJniSpec` pins it.
+- On the Mac every registered ELF method enters through `jnibridge.c`'s `jt_common`, including those with all
+  arguments in registers (a direct call without a spill). This gives a tail branch to a JNI varargs slot a known
+  return address, `jt_return`. Checking only for an address in the ELF arena missed these calls: clang had already
+  restored HotSpot's return address, and HotSpot read the stack as a jobject instead of the argument register
+  (issue 814, SIGBUS in VtableBlob). The 16,384 entry stubs are shared by target and stack layout across repeated
+  registrations. As before, signatures with more than 48 stack arguments bypass adaptation. For the app loader's
+  `ClassLoader.loadClass(String)`, ELF `CallObjectMethod` and its V form use `ElfLoader.loadFromNative` to accept
+  slash-separated names and array descriptors without initializing the class. Custom loaders keep their own lookup.
+  Linux and the A form use the JDK's naming rules. `NativeLoaderTest.tailCallFromNativeToClassLoader` (the arm64
+  fixture ends in `br x4`) and `nativeEntryRebuildsStackArguments` cover both entry paths.
 - `ioctl` (Mac only; Linux has glibc's) translates Linux request numbers: FIONBIO, FIONREAD, FIOASYNC, and FIOCLEX/
   FIONCLEX as `fcntl(F_SETFD)` without reading the third argument, which those two do not take (libuv's `uv__cloexec`
   leaves a stale value there: issue 829, a SIGSEGV in `net_ioctl`, which copied an interface name from it before even

@@ -1433,6 +1433,19 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_overloaded__I
   return (*env)->NewStringUTF(env, b);
 }
 
+// Six integer registers after env and self, then two packed ints on the Mac and two 8-byte slots on Android.
+JNIEXPORT jint JNICALL Java_dev_apksim_composeapp_LoaderFixture_stackArgs(
+    JNIEnv *env, jobject self, jint a, jint b, jint c, jint d, jint e, jint f, jint g, jint h) {
+  return a + b + c + d + e + f + 10 * g + h;
+}
+
+// Keep the last call in tail position: on arm64 clang branches to the JNI entry with the JVM's return address.
+JNIEXPORT jclass JNICALL Java_dev_apksim_composeapp_LoaderFixture_load(JNIEnv *env, jobject self, jobject loader, jstring name) {
+  jclass cls = (*env)->GetObjectClass(env, loader);
+  jmethodID load = (*env)->GetMethodID(env, cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+  return (jclass)(*env)->CallObjectMethod(env, loader, load, name);
+}
+
 JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_check(JNIEnv *env, jobject self, jstring jname) {
   (void)self;
   const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
