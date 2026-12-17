@@ -47,7 +47,8 @@ none for a stream that did not ask; ci-smoke's app part), `serve-check.py`'s `ch
 canvas == `shot`; Mac, not CI). Not done: JPEG streams (no flag byte; a JPEG page could take a PNG by its magic), and
 `viewport`'s k = 2 is kept (a still is at the encoded size: with the canvas shown at half size or less in device
 pixels, the pixels it drops are not on screen anyway).
-Serve relays frames with at most two in flight per tab (the page acknowledges each one decoded and shows it at its
+Serve relays frames with a window in flight per tab sized from the ping round trip and the app's frame interval, up to
+`--in-flight` and 1 MB (`Session.window`, `mayFly`; the page acknowledges each one decoded and shows it at its
 next display refresh, from a queue of at most two, pacing the instance to that display with `vsync`; with H.264 a tab that
 falls behind drops to the next keyframe, which serve asks for; when that repeats, the tab decoding slower than the app
 draws, serve sends the instance `pace MS` and `FrameStream` encodes at most one new frame per MS, the newest, so the
@@ -356,8 +357,8 @@ bitrate slashed 4000 -> 1500 kbps). Three interactions in `Session.java` and `Pa
    release a pace below `1.15 * RTT` (92 ms at 80 ms RTT, 173 ms at 150 ms RTT); once set, a transient stall pins the
    stream at 25-40 fps for 8-128 s.
 
-Measured A/B with a local prototype of the changes below (not in this commit; the follow-up WebSocket-tuning pull
-request ships them) (2 interleaved rounds, VP9 adaptive, symmetric loss, `Session.frameIntervalMs` initialized to `16.7 ms`
+Measured A/B with a local prototype of the changes below (the WebSocket-tuning pull request that followed shipped them,
+with two corrections: see "What shipped" after the table) (2 interleaved rounds, VP9 adaptive, symmetric loss, `Session.frameIntervalMs` initialized to `16.7 ms`
 with downward EMA `0.5`, `MAX_WAITING = 6`, `Pacer.fastEase` subtracting `linkMs`, plus `--in-flight 24`; plus a 1-round
 isolation pass with `--in-flight 8`):
 
@@ -375,6 +376,28 @@ isolation pass with `--in-flight 8`):
 | 3M | 150 | 0.0% | 36.4 / 31.5 | **93.8 / 92.6** | — | 163 / 150 | **88 / 102** | 2 / 2 | **0 / 0** | 1500k | **12000k** |
 | 3M | 150 | 1.0% | 9.0 / 18.2 | **54.4 / 60.5** | — | 346 / 217 | 259 / 216 | 2 / 3 | 4 / 2 | 1500/1000k | 1000k |
 | 3M | 150 | 2.0% | 14.4 / 17.6 | **25.4 / 35.4** | — | 402 / 482 | **327 / 260** | 3 / 6 | **0 / 0** | 1000k | 2500k |
+
+**What shipped** (`Session`, `Pacer`, `Serve`): `frameIntervalMs` starts at 16.7 ms and moves 0.3 of the way to each
+gap, both ways; `MAX_WAITING = 6`; `--in-flight` defaults to 24; `Pacer.fastEase` takes an ack's latency less the
+link's round trip (the quickest ping), floored at the link's round trip per `--in-flight` frames. Measured again on the
+arm64 image with `tc netem`, 0% loss: 80-150 ms went from 27-40 to 92-108 fps with no drops to a keyframe, and a 20 ms
+link did not change. The two corrections to the prototype, each found by that run:
+
+- The prototype's EMA followed a shorter gap at 0.5 and a longer one at 0.1. That settles low (120 Hz frames 5 and
+  12 ms apart: ~6 ms), so the window grew past what the link needs (19 -> 24 at 150 ms) and a slow tab (30 ms a frame)
+  queued 17 frames, its decode p95 172 -> 458 ms. Symmetric 0.3: 12 queued, p95 287 ms, the 80/150 ms gains kept
+  (96 fps, no drops, 12000 kbps).
+- With no floor, a paced link whose window is the limit (round trip / `--in-flight` over ~8 ms: `--in-flight 4` at
+  200 ms, the default 24 at 300 ms) acks a round trip plus ~1 ms, so the quick-ack easing dropped the pace to 0 at every
+  trial (1, 2, 4, 8, 16 s) and each overflowed into a drop to a keyframe and a bit rate cut (keyDrops 2 -> 5, 1500 ->
+  1000 kbps). Floored at a round trip per `--in-flight` frames (6.25 ms at 150 ms / 24: still no pace): keyDrops 2,
+  1500-2500 kbps. `PacerCheck` covers both links.
+
+A rejoin also clears the round trips and the frame interval (a tab moving from a 20 ms link to a 150 ms one kept the
+20 ms ping for seconds), and a pong whose echoed time is negative or over 60 s is ignored. Still open: on a 3 Mbit/s cap
+at 80-150 ms, a drag that no longer drops lets `BitrateAdaptor` climb to 12000 kbps, and the Shader tab then bursts
+~4.2 Mbit/s into the 3 Mbit/s link (H.264 Shader p95 84 -> 876 ms). The 1 MB byte budget bounds memory and backlog,
+not delay: at 3 Mbit/s it is 2.7 s of queue.
 
 - **Track 3B conclusion:** **Do not build WebRTC/WebTransport yet.** Ship the ~8-line `Session`/`Pacer` tuning + higher
   default `--in-flight` (16-24; `TCP_NODELAY` is already on in `Serve.java:1076`). That alone fixes the 80-150 ms

@@ -96,7 +96,9 @@ apksim serve [--port N] [--bind ADDR] [--token FILE] [--max N] [--idle SECONDS] 
   the server adapts the bit rate to the link (ramping from 4000 up to 16000 kbps on fast links, stepping down to
   1000 kbps under congestion) in place without forcing keyframes; passing `--bitrate` explicitly pins it. An app's
   ordinary screens use 1-2 Mbps of it; more sharpens heavy motion and new screens (measured below).
-- `--in-flight N` (default 8, 1-32): the most frames in flight to a tab (below); 2 is the old fixed window.
+- `--in-flight N` (default 24, 1-32): the most frames in flight to a tab (below); 2 is the old fixed window. 24
+  covers 120 fps on a 150 ms link, which needs 19 (8, the default before, was below that). The 1 MB byte budget
+  (below) still caps the window's memory and backlog, but not its delay: on a 3 Mbit/s link 1 MB is 2.7 s of queue.
 - `--codec auto|vp9|h264|jpeg` (default `auto`): `auto` lets the instance pick the best video codec the tab decodes
   (VP9 on Linux via `libvpx`, H.264 on Mac via VideoToolbox or Linux fallback); `vp9` prefers VP9, `h264` forces H.264,
   and `jpeg` always streams JPEG. In a macOS virtual machine, where VideoToolbox's low-latency H.264 session opens but
@@ -637,11 +639,13 @@ screen rectangle, a click at its centre landing at the app's centre, the cutout 
   so the window is sized from what is measured: `clamp(ceil(rtt / frame_interval) + 1, 2, --in-flight)`, where `rtt` is
   the quickest of the last 8 WebSocket ping round trips (serve pings every 0.5 s while frames flow; a browser's pong
   does not wait for the page, so a tab slow to decode cannot inflate it) and `frame_interval` the smoothed gap between
-  the instance's frames, ignoring gaps over 250 ms (a still screen sends none). Past the first two frames a frame is sent only while the bytes in flight stay under
+  the instance's frames, ignoring gaps over 250 ms (a still screen sends none). It starts at 16.7 ms and moves 0.3 of
+  the way to each gap, so on a link with delay the window has grown a few frames into a drag; a rejoin starts it, and
+  the ping round trips, again. Past the first two frames a frame is sent only while the bytes in flight stay under
   1 MB, so a slow link sees current frames rather than a backlog. A slow tab or network sees fewer frames, never older
   ones: frames that arrive meanwhile replace the waiting one. The `s` stats message has `window` (effective), `pingRttMs`, `ackRttMs`
   (-1 before the first ack; it includes the tab's decode and draw) and `frameMs`, so a client can tell whether the
-  network or the app is the limit. H.264 frames each need the one before, so none is skipped: up to three wait, and a tab further
+  network or the app is the limit. H.264 frames each need the one before, so none is skipped: up to six wait, and a tab further
   behind drops everything to the next keyframe, which serve asks the instance for at once (the instance does the same
   for serve, past 30 waiting). A keyframe is several times a delta, so a tab that decodes a little slower than the
   app draws would repeat that cycle and the video would freeze and jump (issue 232): after a second drop within 2 s serve sends the
@@ -650,7 +654,7 @@ screen rectangle, a click at its centre landing at the app's centre, the cutout 
   (its send time plus the quickest ping round trip, so neither the app's idle time nor a slow link's delay counts), and
   the link's, an ack round trip per window of frames; before 4 acks with `--in-flight 1`, the ack round trip)), and the encoder makes at
   most one new frame per MS, the newest at that time, so the stream stays a valid chain at the rate the tab manages.
-  After 8 s without a drop the pace is tried 15% quicker (a faster tab gets its rate back); a tab that acks quickly again does not wait for those steps: once 8 acks since the pace last changed all came back fast, the pace jumps to the slowest of them x 1.15 (none under 8 ms), as a trial too (issue 465); a drop during that trial
+  After 8 s without a drop the pace is tried 15% quicker (a faster tab gets its rate back); a tab that acks quickly again does not wait for those steps: once 8 acks since the pace last changed all came back fast, the pace jumps to the slowest of them, less the link's round trip (the quickest ping) but no less than that round trip per `--in-flight` frames (what the link carries at best), x 1.15 (none under 8 ms), as a trial too (issue 465; counting the round trip kept any pace under 1.15 round trips, and without the floor a link whose window is the limit lost its pace at every trial and dropped to a keyframe); a drop during that trial
   puts the pace that held back and doubles the wait before the next one (128 s at most), so a tab at its limit sees a
   keyframe ever more rarely. A drop under a pace that was not a trial makes it a quarter slower. A tab that has acked nothing for 2 s while a frame is owed is stalled, not slow (held acks, a hung decoder): its drops change no pace, and the first ack for a frame sent over 2 s earlier clears the pace, trial and backoff and sends `pace 0` (issue 401). An instance with
   several stream viewers keeps a pace per H.264 viewer and uses the slowest, and none while a JPEG viewer is attached.
@@ -948,7 +952,7 @@ spelled-out size or unknown name is refused; with `--app-default-size WXxHY` (pi
 `--device`) that a session naming no device shows it. Then a second tab
 asks for H.264 (`--h264 required|optional|skip`; CI requires it): the first frame is a keyframe with SPS, PPS and IDR,
 a drag gives delta frames only, a `key` request on a still screen brings a keyframe, a tab that stops acknowledging
-gets at most two frames, and once it acknowledges again the stream resumes at a keyframe. It prints the numbers
+gets at most its window (two on a fast link, up to `--in-flight` on a slow one), and once it acknowledges again the stream resumes at a keyframe. It prints the numbers
 below.
 `scripts/ci-smoke.sh` runs it against the Linux image with a token on a non-loopback bind, as CI does.
 `scripts/share-check.py URL [--token FILE] [--viewers 200] [--server-max N] [--stall]` checks shared sessions against a
