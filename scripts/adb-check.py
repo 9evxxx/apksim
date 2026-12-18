@@ -15,6 +15,7 @@ first failure. adb comes from PATH, or $ADB.
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -217,6 +218,166 @@ def covered_windows(serial, port):
     close()
 
 
+def logcat_formats(serial):
+    """`logcat -v long -v epoch` as Android Studio's Logcat window reads it (its header regex, from its
+    LogcatHeaderParser), and `logcat -B`: logger_entry v4 records as AOSP liblog reads them (issue 880)."""
+    # stdout alone: an adb notice on stderr (a daemon starting) is not a log entry
+    text = subprocess.run([ADB, "-s", serial, "shell", "logcat", "-d", "-v", "long", "-v", "epoch"], capture_output=True,
+                          text=True, timeout=60).stdout
+    # ASCII digits only: Studio's header regex is [0-9]-based in effect (it parses them with toInt/toLong)
+    header = re.compile(r"^\[ +[0-9]+\.[0-9]{3} +[0-9]+: *[0-9]+ +[VDIWEAF]/.*? +]$", re.ASCII)
+    entries = text.split("\n\n")
+    heads = [e.lstrip("\n").split("\n", 1)[0] for e in entries if e.strip()]
+    if not heads or any(not header.match(h) for h in heads):
+        fail("logcat -v long -v epoch: a header Android Studio would not read: "
+             + next((h for h in heads if not header.match(h)), "(none)"))
+    data = subprocess.run([ADB, "-s", serial, "exec-out", "logcat", "-d", "-B"], capture_output=True, timeout=60).stdout
+    off = n = 0
+    while off < len(data):
+        if off + 28 > len(data):
+            fail(f"logcat -B: {len(data) - off} bytes left after {n} records, less than a header")
+        ln, hs = struct.unpack_from("<HH", data, off)
+        pid, tid, sec, nsec, lid, uid = struct.unpack_from("<iIIIII", data, off + 4)
+        payload = data[off + hs:off + hs + ln]
+        if hs != 28 or ln > 4068 or len(payload) != ln or payload[-1:] != b"\0" or not 2 <= payload[0] <= 7 \
+                or b"\0" not in payload[1:-1] or nsec >= 10**9 or lid != 0 or abs(sec - time.time()) > 86400:
+            fail(f"logcat -B: record {n} at byte {off} is not a logger_entry v4: {data[off:off + 48]!r}")
+        off += hs + ln
+        n += 1
+    if n < len(heads):  # more when the app logged between the two reads
+        fail(f"logcat -B gave {n} records, logcat -v long {len(heads)} entries before it")
+    print(f"ok: logcat -v long -v epoch ({len(heads)} headers Android Studio reads) and -B ({n} records)")
+    logcat_known_lines(serial)
+
+
+def records(data):
+    """logger_entry v4 records in data, as (pid, tid, sec, nsec, uid, priority, tag, message bytes)."""
+    out, off = [], 0
+    while off + 28 <= len(data):
+        ln, hs = struct.unpack_from("<HH", data, off)
+        pid, tid, sec, nsec, lid, uid = struct.unpack_from("<iIIIII", data, off + 4)
+        payload = data[off + hs:off + hs + ln]
+        if hs != 28 or len(payload) != ln or ln > 4068 or payload[-1:] != b"\0":
+            fail(f"logcat -B: a bad record at byte {off}: {data[off:off + 48]!r}")
+        tag, msg = payload[1:-1].split(b"\0", 1)
+        out.append((pid, tid, sec, nsec, uid, payload[0], tag.decode(), msg))
+        off += hs + ln
+    return out
+
+
+def logcat_known_lines(serial):
+    """Lines written with `log -t TAG`, read back: streamed through `shell:` (text and -B), a message cut on a UTF-8
+    boundary, -T at a line's own time (epoch and date forms), threadtime,uid, the zone modifiers, and every number
+    in ASCII under a locale with other digits (ar-EG)."""
+    run = lambda *a: subprocess.run([ADB, "-s", serial, *a], capture_output=True, timeout=60).stdout
+    # streaming through shell: (no -d): the line arrives while logcat runs, in text and in binary
+    for args, want in ((["-v", "threadtime"], b"I LcStream: streamed\n"), (["-B"], b"LcStream\0streamed\0")):
+        proc = subprocess.Popen([ADB, "-s", serial, "shell", "logcat", "-T", "1", *args, "-s", "LcStream"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        got = bytearray()
+        timer = threading.Timer(20, proc.kill)
+        timer.start()
+        try:
+            time.sleep(1.5)
+            adb(serial, "shell", "log", "-t", "LcStream", "streamed")
+            while want not in got:
+                b = proc.stdout.read1(65536)
+                if not b:
+                    break
+                got += b
+        finally:
+            timer.cancel()
+            proc.kill()
+            proc.wait()
+        if want not in got:
+            fail(f"logcat {' '.join(args)} through shell: did not stream the line: {bytes(got[-300:])!r}")
+        if args == ["-B"]:
+            recs = records(bytes(got[:got.index(want) + len(want)]))
+            if not recs or recs[-1][6] != "LcStream" or recs[-1][7] != b"streamed" or recs[-1][5] != 4:
+                fail(f"logcat -B through shell: {recs[-1:]!r}")
+
+    # a message longer than a payload: cut at 4068 bytes, not inside a character. adb takes no command over 4 KB, so
+    # a one-letter tag (4064 bytes of room) and 4071 bytes, whose byte 4064 is inside an e-acute (cut to 4063)
+    long_msg = "x" + "\u00e9" * 2035
+    adb(serial, "shell", "log", "-t", "T", long_msg)
+    recs = [r for r in records(run("exec-out", "logcat", "-d", "-B", "-s", "T")) if r[6] == "T"]
+    if not recs:
+        fail("logcat -B: the long line is missing")
+    msg = recs[-1][7]
+    try:
+        text = msg.decode("utf-8")
+    except UnicodeDecodeError:
+        fail(f"logcat -B: the long message was cut inside a character: ...{msg[-4:]!r}")
+    payload = 1 + 1 + 1 + len(msg) + 1
+    if payload != 4067 or not long_msg.startswith(text):
+        fail(f"logcat -B: the long message's payload is {payload} bytes, {len(text)} characters")
+
+    # -T TIME at a line's own time: that line and later ones, none before (epoch and date forms, inclusive)
+    adb(serial, "shell", "log", "-t", "LcTime", "before")
+    time.sleep(0.05)
+    adb(serial, "shell", "log", "-t", "LcTime", "after")
+    out = run("shell", "logcat", "-d", "-v", "epoch,nsec", "-s", "LcTime").decode()
+    m = re.search(r"^ *([0-9]+\.[0-9]{9}) .*: after$", out, re.M | re.A)
+    if not m:
+        fail(f"logcat -v epoch,nsec: no 'after' line: {out!r}")
+    for since in (m.group(1),):
+        got = run("shell", "logcat", "-d", "-v", "brief", "-T", since, "-s", "LcTime").decode()
+        if "after" not in got or "before" in got:
+            fail(f"logcat -T {since}: {got!r}")
+    out = run("shell", "logcat", "-d", "-v", "time,year", "-s", "LcTime").decode()
+    m = re.search(r"^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}\.[0-9]{3}) .*: after$", out, re.M | re.A)
+    if not m:
+        fail(f"logcat -v time,year: no 'after' line: {out!r}")
+    got = run("shell", "logcat", "-d", "-v", "brief", "-T", f"'{m.group(1)}'", "-s", "LcTime").decode()
+    if "after" not in got or "before" in got:
+        fail(f"logcat -T '{m.group(1)}': {got!r}")
+
+    # threadtime,uid: the uid (its name when as short as u0_a1) and the pid in columns of their own, as logprint
+    adb(serial, "shell", "log", "-t", "LcUid", "uid line")
+    out = run("shell", "logcat", "-d", "-v", "threadtime,uid", "-s", "LcUid").decode()
+    if not re.search(r"^[0-9]{2}-[0-9]{2} [0-9:]{8}\.[0-9]{3} +(u[0-9]+_a[0-9]|[0-9]+) +[0-9]+ +[0-9]+ I LcUid   : uid line$",
+                     out, re.M | re.A):
+        fail(f"logcat -v threadtime,uid: {out!r}")
+    out = run("shell", "logcat", "-d", "-v", "time,uid", "-s", "LcUid").decode()
+    if not re.search(r"I/LcUid   \( *(u[0-9]+_a[0-9]|[0-9]+): *[0-9]+\): uid line$", out, re.M | re.A):
+        fail(f"logcat -v time,uid: {out!r}")
+
+    # zone: the offset after the time (each zone toggles it); a zone's name: the time there, the offset on
+    out = run("shell", "logcat", "-d", "-v", "epoch", "-s", "LcUid").decode()
+    secs = int(re.search(r"^ *([0-9]+)\.[0-9]{3} ", out, re.M | re.A).group(1))
+    out = run("shell", "logcat", "-d", "-v", "time,year,UTC", "-s", "LcUid").decode()
+    utc = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(secs))
+    if not re.search(r"^" + re.escape(utc) + r"\.[0-9]{3} \+0000 I/LcUid", out, re.M | re.A):
+        fail(f"logcat -v time,year,UTC: want {utc} +0000: {out!r}")
+    out = run("shell", "logcat", "-d", "-v", "time,zone", "-s", "LcUid").decode()
+    if not re.search(r"^[0-9-]{5} [0-9:]{8}\.[0-9]{3} [+-][0-9]{4} I/LcUid", out, re.M | re.A):
+        fail(f"logcat -v time,zone: no offset: {out!r}")
+    out = run("shell", "logcat", "-d", "-v", "time,zone,zone", "-s", "LcUid").decode()
+    if not re.search(r"^[0-9-]{5} [0-9:]{8}\.[0-9]{3} I/LcUid", out, re.M | re.A):
+        fail(f"logcat -v time,zone,zone: an offset: {out!r}")
+
+    # a locale with its own digits: logcat's numbers stay ASCII (tools parse them)
+    before = adb(serial, "shell", "apksim", "locale").strip()
+    adb(serial, "shell", "apksim", "locale", "ar-EG")
+    try:
+        time.sleep(1)
+        adb(serial, "shell", "log", "-t", "LcLocale", "digits")
+        checks = {
+            ("-v", "long", "-v", "epoch"): r"^\[ +[0-9]+\.[0-9]{3} +[0-9]+: *[0-9]+ I/LcLocale +]$",
+            ("-v", "threadtime"): r"^[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} +[0-9]+ +[0-9]+ I LcLocale: digits$",
+            (): r"^[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} +[0-9]+ +[0-9]+ I LcLocale: digits$",
+            ("-v", "time,year,zone,usec,uid"): r"^[0-9]{4}-[0-9-]{5} [0-9:]{8}\.[0-9]{6} [+-][0-9]{4} I/LcLocale\( *\w+: *[0-9]+\): digits$",
+        }
+        for args, pattern in checks.items():
+            out = run("shell", "logcat", "-d", *args, "-s", "LcLocale").decode()
+            if not re.search(pattern, out, re.M | re.A):
+                fail(f"logcat {' '.join(args)} under ar-EG: not ASCII digits: {out!r}")
+    finally:
+        adb(serial, "shell", "apksim", "locale", before or "en-US")
+    print("ok: logcat streams through shell (text, -B), cuts a long line on a UTF-8 boundary, -T TIME, threadtime,uid, "
+          "zone and UTC, ASCII digits under ar-EG")
+
+
 def dumpsys(serial):
     """`dumpsys activity activities|top`, `window windows`, `package`, `alarm`, `jobscheduler` and `notification`, in the
     formats tools grep: ActivityRecord and Window lines, Package [..] with versionName, Alarm and JOB and
@@ -345,6 +506,7 @@ def main():
     adb(serial, "wait-for-device")
     uiautomator_dump(serial)
     screenrecord(serial)
+    logcat_formats(serial)
 
     out = adb(serial, "install", "-t", "-g", apk)
     if "Success" not in out:
