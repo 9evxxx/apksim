@@ -1596,9 +1596,10 @@ public class Host {
    * An OAuth redirect activity reaches the activity waiting for the sign-in this way (Auth0, AppAuth: CLEAR_TOP |
    * SINGLE_TOP to a singleTask activity); stacked as a second copy, that one finished at once and the first saw a
    * cancel. Activities that are finishing do not count as being above it (the redirect activity itself). Still stacked,
-   * as every start was: a standard activity under CLEAR_TOP alone (finished and made again on a device), NEW_TASK |
-   * CLEAR_TASK, and a start for a result. Approximate: there is one stack, so a singleInstance activity's return
-   * finishes what is above it, where a device keeps those in another task.
+   * as every start was: a standard activity under CLEAR_TOP alone (finished and made again on a device), and a start
+   * for a result. NEW_TASK | CLEAR_TASK is a fresh instance over an emptied task (updateActivityStack). Approximate:
+   * there is one stack, so a singleInstance activity's return finishes what is above it, where a device keeps those in
+   * another task.
    */
   private boolean deliverToRunning(String name, Intent intent) throws Exception {
     android.content.pm.ActivityInfo info;
@@ -1625,9 +1626,7 @@ public class Host {
         || info.launchMode == android.content.pm.ActivityInfo.LAUNCH_SINGLE_INSTANCE;
     boolean clearTop = (intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0
         && (singleTop || info.launchMode != android.content.pm.ActivityInfo.LAUNCH_MULTIPLE);
-    // NEW_TASK | CLEAR_TASK asks for the task emptied and a fresh instance (an app restarting itself): not this.
-    int clearTask = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK;
-    if ((intent.getFlags() & clearTask) == clearTask) return false;
+    if (clearsTask(intent)) return false;
     if (!task && !clearTop && !(singleTop && onTop)) return false;
     Intent delivered = intent.getComponent() == null
         ? new Intent(intent).setComponent(new ComponentName(app.getPackageName(), name)) : intent;
@@ -1650,6 +1649,12 @@ public class Host {
       return null;
     });
     return true;
+  }
+
+  /** NEW_TASK | CLEAR_TASK: the task's activities are finished and a fresh instance of the target starts (an app restarting itself). */
+  static boolean clearsTask(Intent intent) {
+    int clearTask = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK;
+    return (intent.getFlags() & clearTask) == clearTask;
   }
 
   private void updateActivityStack() throws Exception {
@@ -1700,14 +1705,21 @@ public class Host {
       }
       // (One started for another app's result is a new activity: an onNewIntent would lose its token.)
       if (!forResult && token == 0 && deliverToRunning(c.getClassName(), next)) continue;
+      List<ActivityController<? extends Activity>> cleared = clearsTask(next) ? new ArrayList<>(stack) : List.of();
       start(c.getClassName(), next);
+      // The task's earlier activities finish; the loops below stop and destroy them (issue 892).
+      Crashes.app(() -> {
+        for (ActivityController<? extends Activity> old : cleared) if (!old.get().isFinishing()) old.get().finish();
+        return null;
+      });
       if (forResult) results.started(stack.peek(), requester, next);
       if (token != 0) results.startedFor(stack.peek().get(), token);
     }
     while (!stack.isEmpty() && stack.peek().get().isFinishing()) {
       ActivityController<? extends Activity> done = stack.pop();
       lastFinished = done.get();
-      destroyActivity(done.pause().stop());
+      moveTo(done, 0);  // a clear-task start's old activities may be paused or stopped already
+      destroyActivity(done);
       results.finished(done.get());  // its setResult, delivered before the requester resumes
       ActivityController<? extends Activity> below = stack.peek();
       if (below != null) arrange(new ArrayList<>(stack), false);
