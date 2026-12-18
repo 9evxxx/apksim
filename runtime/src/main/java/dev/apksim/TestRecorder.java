@@ -16,8 +16,9 @@ import org.junit.runner.Description;
  * A movie of each test in an `--instrument` run (`--record failed|all --record-dir DIR`, issue 132): Motion-JPEG in
  * DIR/&lt;class&gt;/&lt;method&gt;-&lt;hash&gt;.avi ({@link Bundles#folder}'s name), kept for a failed test (or every test with
  * `all`) and deleted otherwise. A test run has no window or Host loop, so frames are not presented: after each window
- * traversal ({@link ShadowSimViewRootImpl}) the screen is drawn, as a failure bundle's screen.png is but on a CPU canvas
- * ({@link Bundles#screenBitmap}), at most {@code --record-fps} (default 15) times a second of real time, scaled to fit
+ * draw ({@link ShadowSimViewRootImpl}, which keeps what it recorded) the windows' recordings are rasterized by HWUI
+ * ({@link Bundles#screenBitmapDrawn}; no view is drawn again, issue 881), at most {@code --record-fps} (default 15)
+ * times a second of real time, scaled to fit
  * {@code --record-size} (default 1280x720, never up). {@link MjpegRecorder} repeats the last frame at that rate while
  * nothing changes, so the movie runs in real time; the simulated clock's jumps over idle time do not show in it.
  * The recorder starts at a test's first frame (a test that never shows a window leaves no file) and ends at its end.
@@ -25,16 +26,28 @@ import org.junit.runner.Description;
  *
  * <p>A recording must never be what fails a test (issue 144: a capture taken inside ViewRootImpl.performDraw, through
  * HWUI's HardwareRenderingScreenshot, never returned from nSyncAndDrawFrame and held the test past its timeout). So a
- * frame is taken from a main-thread message posted after the traversal, never inside a window draw, and drawn in
- * software, never through the render thread. A frame slower than {@link #SLOW_MS} ends that test's movie there.
+ * frame is taken from a main-thread message posted after the traversal, never inside a window draw. Until issue 881
+ * it was drawn again on a CPU canvas, which ran every view's onDraw and computeScroll once more per frame; it now
+ * rasterizes the window draw's own display list through HWUI, outside any draw, as a failure bundle's screen.png is
+ * taken. A frame slower than {@link #SLOW_MS} ends that test's movie there.
  */
 final class TestRecorder {
   private TestRecorder() {}
 
   private static final String MODE = System.getProperty("apksim.record");
   private static final String DIR = System.getProperty("apksim.record.dir");
-  static final boolean ON = ("failed".equals(MODE) || "all".equals(MODE)) && DIR != null && TestActivities.testRun()
+  static final boolean RECORD = ("failed".equals(MODE) || "all".equals(MODE)) && DIR != null && TestActivities.testRun()
       && !Boolean.parseBoolean(System.getProperty("apksim.instrument.log"));
+  /**
+   * `--window MODE` with `--instrument` (issue 881): the same frames go to a window that only watches
+   * ({@link SimWindow#openViewer}), for every test, with or without a movie.
+   */
+  static final boolean LIVE = System.getProperty("apksim.testWindow") != null && TestActivities.testRun() && HostOs.MAC
+      && !Boolean.parseBoolean(System.getProperty("apksim.instrument.log"));
+  /** For scripts/test-window-check.py: the window's own pixels after each test, DIR/Class#method.ppm (`wshot`'s capture). */
+  private static final String WINDOW_SHOTS = System.getProperty("apksim.testWindow.shots");
+  private static boolean viewerFailed;
+  static final boolean ON = RECORD || LIVE;
   private static final boolean ALL = "all".equals(MODE);
   /** `--record-format mp4` (H.264, {@link Mp4Recorder}) or avi (Motion-JPEG, the default). */
   private static final boolean MP4 = "mp4".equals(System.getProperty("apksim.record.format", "avi"));
@@ -89,8 +102,11 @@ final class TestRecorder {
     finish(false);
     resetScheduling();
     current = d;
-    base = Paths.get(DIR, d.getClassName(), Bundles.folder(d.getClassName(), d.getMethodName()));
-    file = Paths.get(base + (MP4 ? ".mp4" : ".avi"));
+    if (LIVE) SimWindow.viewerTitle(d.getClassName().replaceAll(".*\\.", "") + "#" + d.getMethodName());
+    if (RECORD) {
+      base = Paths.get(DIR, d.getClassName(), Bundles.folder(d.getClassName(), d.getMethodName()));
+      file = Paths.get(base + (MP4 ? ".mp4" : ".avi"));
+    }
     started = false;
     lastNanos = 0;
     lastTookNanos = 0;
@@ -195,6 +211,20 @@ final class TestRecorder {
     });
   }
 
+  /**
+   * A window is about to go (an activity's pause, before its stop and destroy drop its views' display lists;
+   * ViewRootImpl.die for any other window): a frame its last draw made that is still waiting for its time is taken
+   * now, from that draw's recording, or it would be lost (a test rule closes its activity before the test's end, and
+   * a test that ends right after a change was drawn showed the screen before it).
+   */
+  static void windowGoing() {
+    if (!ON || !active || failed || capturing || !pending || ShadowSimViewRootImpl.drawing > 0
+        || Looper.myLooper() != Looper.getMainLooper()) {
+      return;
+    }
+    capture(System.nanoTime());
+  }
+
   private static void onDeadline(int gen) {
     if (gen != generation) return;  // a callback that outlived its test's boundary
     scheduled = false;
@@ -204,14 +234,31 @@ final class TestRecorder {
     onDraw();
   }
 
+  /**
+   * One frame: the screen as the windows last drew it, their own recordings rasterized ({@link Bundles#screenBitmapDrawn}).
+   * Nothing here draws a view, so a view that counts or changes state in onDraw or computeScroll sees the same draws
+   * whether the run is watched or not (issue 881).
+   */
   private static void capture(long now) {
     capturing = true;
     pending = false;
     final boolean first = !started;  // its time includes one-off setup (files, encoder): not a measure of a draw
     Bitmap screen = null;
     try {
-      screen = Bundles.screenBitmap(true);
+      screen = Bundles.screenBitmapDrawn();
       if (TEST_DELAY_MS > 0) Thread.sleep(TEST_DELAY_MS);
+      if (LIVE) {
+        try {
+          SimWindow.viewerFrame(screen);
+        } catch (RuntimeException | LinkageError e) {  // the window's trouble must not cost the movie its frame
+          if (!viewerFailed) System.err.println("[apksim] the test window: " + e);
+          viewerFailed = true;
+        }
+      }
+      if (!RECORD) {
+        started = true;  // the interval between frames counts from here, as for a movie
+        return;
+      }
       if (!started) {
         double k = Math.min(1.0, Math.min(MAX[0] / (double) screen.getWidth(), MAX[1] / (double) screen.getHeight()));
         w = Math.max(16, (int) (screen.getWidth() * k) & ~1);
@@ -263,8 +310,7 @@ final class TestRecorder {
     } catch (VirtualMachineError e) {
       throw e;  // out of memory and the like: not the recorder's to hide
     } catch (Throwable e) {
-      // No window yet (or any more), or a view that cannot draw on a CPU canvas (an AssertionError): the movie keeps
-      // its last frame. A failing frame never fails the test.
+      // No window drawn yet (or any more), or HWUI could not rasterize: the movie keeps its last frame. A failing frame never fails the test.
     } finally {
       if (screen != null) screen.recycle();
       capturing = false;
@@ -286,7 +332,7 @@ final class TestRecorder {
   private static void cutOff(long took) {
     failed = true;
     pending = false;
-    if (started) {
+    if (started && RECORD) {
       try {
         cutOffMs = usingMp4 ? Mp4Recorder.stop() : MjpegRecorder.stop();
       } catch (VirtualMachineError e) {
@@ -296,7 +342,7 @@ final class TestRecorder {
       }
       cutOff = true;
     }
-    System.err.println("[apksim] recording " + (current == null ? "" : current.getClassName() + "#"
+    System.err.println("[apksim] " + (RECORD ? "recording " : "the test window, ") + (current == null ? "" : current.getClassName() + "#"
         + current.getMethodName() + " ") + "stopped: a frame took " + took + " ms (the test goes on without it)");
   }
 
@@ -314,6 +360,9 @@ final class TestRecorder {
           + " ms");
     }
     finish(failed || ALL);
+    if (LIVE && WINDOW_SHOTS != null) {
+      SimWindow.viewerSnapshot(Paths.get(WINDOW_SHOTS, d.getClassName() + "#" + d.getMethodName() + ".ppm").toString());
+    }
   }
 
   /**
@@ -337,6 +386,7 @@ final class TestRecorder {
     keptFor = null;
     if (!started) return;
     started = false;
+    if (!RECORD) return;  // only the window: no movie to finish
     long ms;
     try {
       ms = cutOff ? cutOffMs : usingMp4 ? Mp4Recorder.stop() : MjpegRecorder.stop();

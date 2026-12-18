@@ -194,7 +194,7 @@ Common options (each is listed with its values in the README, "Devices and launc
   --control-token-file FILE     the channel answers only connections that first send `auth` and FILE's token
   --no-relaunch-on-exit         an app that restarts its own process ends the instance (default: it is launched again)
   --adb PORT|auto|emulator      adb device (adb connect localhost:PORT); emulator: listed as emulator-N, adb emu works
-  --headless, --window front|nofocus|background|minimized|hidden
+  --headless, --window front|nofocus|background|minimized|hidden   (with --instrument: watch the tests in a window)
   --float-on-top                keep the Mac window above other apps' windows (Window > Float on Top)
   --network record|replay FILE, --network-profile offline|3g|lossy
   --ui-inspect names,recompositions,attributes   the `ui` inspection's switches on from the first screen (docs/ui-inspection.md)
@@ -450,6 +450,11 @@ if [[ "${1:-}" == --standby ]]; then
   # Claim the slot: exec below keeps this PID for the JVM.
   if ! (set -C; echo $$ > "$STANDBY_SOCK.pid") 2>/dev/null; then exit 0; fi
 fi
+# How many of the arguments were typed: saved options and a device profile go in front of them, so the parser below
+# knows a typed option by the arguments left when it reaches it (TYPED_WINDOW: only a typed --window shows a test run
+# in a window, issue 881; a value such as `-e expected --window` is not an option).
+TYPED_ARGS=$#
+TYPED_WINDOW=""
 # Saved launch options (docs/saved-options.md): ~/.config/apksim/defaults.conf, then the file --config NAME (or a path)
 # names, one `--option value` per line. They go in front of the command line, so every option typed wins over them (a
 # repeatable option adds to theirs). --no-defaults (or APKSIM_NO_DEFAULTS, set for serve and beam instances) skips
@@ -482,6 +487,7 @@ if [[ -z "${SERVE:-}" && -z "$STANDBY_SOCK" && $# -ge 1 ]]; then
       esac
     done < "$CF"
   done
+  TYPED_ARGS=${#REST[@]}
   set -- ${CONF_ARGS[@]+"${CONF_ARGS[@]}"} ${REST[@]+"${REST[@]}"}
 fi
 # A team's default device: the profile in $APKSIM_DEVICE_PROFILE (set and empty: none), else
@@ -714,7 +720,7 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     --headless) EXTRA+=("-Dapksim.headless=true"); shift ;;
     # How the Mac window shows itself: front (default), nofocus, background, minimized, hidden. APKSIM_WINDOW sets a
     # default for every launch.
-    --window) WINDOW_MODE="$2"; shift 2 ;;
+    --window) WINDOW_MODE="$2"; (($# <= TYPED_ARGS)) && TYPED_WINDOW=1 || TYPED_WINDOW=""; shift 2 ;;
     # Window > Float on Top from the start: the Mac window stays above other apps'. APKSIM_FLOAT_ON_TOP=1 makes it every
     # launch's default.
     --float-on-top) FLOAT_ON_TOP=1; shift ;;
@@ -878,6 +884,9 @@ if [[ -n "${BUNDLES:-}" ]]; then
 fi
 # Always passed: a standby keeps the properties it booted with, and this launch's must replace them.
 EXTRA+=("-Dapksim.window=${WINDOW_MODE:-${APKSIM_WINDOW:-front}}")
+# A test run is headless; a --window typed on the command line (not APKSIM_WINDOW or a saved option) shows its screen in a
+# window that only watches (TestRecorder's frames; issue 881, docs/instrumentation-tests.md).
+[[ -n "${TEST_RUN:-}" && -n "$TYPED_WINDOW" && -n "${WINDOW_MODE:-}" ]] && EXTRA+=("-Dapksim.testWindow=$WINDOW_MODE")
 [[ "${FLOAT_ON_TOP:-${APKSIM_FLOAT_ON_TOP:-0}}" == 1 ]] && EXTRA+=("-Dapksim.floatOnTop=true") || EXTRA+=("-Dapksim.floatOnTop=false")
 # Whether an instance starts the next standby itself (Standby.spawnNext): not when APKSIM_STANDBY_REFILL=0, which
 # apksim serve sets for its sessions, as it refills the standby itself while a session could still take one.
