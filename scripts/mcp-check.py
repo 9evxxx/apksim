@@ -107,6 +107,14 @@ check("MainActivity" in t and "FAB clicks: 0" in t, "launch answers with the scr
 # The FAB's box folds into its icon's label ("Add"); a test app built before the icon had one has it unlabelled. (The
 # list's rows are clickable boxes too, each holding several texts, so they stay unlabelled entries.) The launch answer
 # lists the screen's first nodes only, and the FAB comes after the list: `nodes` has them all.
+history = json.loads(c.ok("events"))
+check(any(e["kind"] == "activity" and e["detail"].endswith("MainActivity") for e in history["events"])
+      and not json.loads(c.ok("events", since=history["next"]))["events"], "events since the last answer")
+check(c.tool("events", since=-1)[1].get("isError"), "invalid event sequence refused")
+check(c.ok("claim") == c.ok("claim", action="status") == "owned", "acquire a write lease")
+check(c.ok("cursor", value="on") == c.ok("cursor") == "cursor on", "cursor enabled")
+check(c.ok("cursor", value="off") == "cursor off", "cursor disabled")
+check(c.ok("claim", action="release") == "ok" and c.ok("claim", action="status") == "free", "release the lease")
 screen = c.ok("nodes")
 fab = [l.split()[0] for l in screen.splitlines() if l.endswith(" click") and l.split(" ", 1)[1] == '"Add" click']
 if not fab:
@@ -190,6 +198,21 @@ check(c.ok("activity").endswith("MainActivity"), "activity")
 check("[apksim]" not in c.ok("logcat", lines=5), "logcat tail has app lines only")
 check("not on screen" in c.tool("tap", ref="e999")[0], "stale ref reports itself")
 check(c.tool("open_url", url="file:///etc/hosts")[1].get("isError"), "file: links refused")
+# A new JVM keeps the port but starts with no lease, feed or cursor. Never repeat the restart action.
+c.ok("record", action="stop")
+c.ok("cursor", value="on")
+c.ok("claim")
+c.tool("open_url", url="apksim://exit?kind=restart")
+end = time.monotonic() + 20
+while time.monotonic() < end:
+    t, res = c.tool("claim", action="status")
+    if not res.get("isError") and t == "free":
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit("MCP did not recover after restart: " + t)
+check(any(e["detail"].endswith("MainActivity") for e in json.loads(c.ok("events"))["events"] if e["kind"] == "activity")
+      and c.ok("cursor") == "cursor on", "reconnect restores events and cursor without reclaiming writes")
 c.ok("quit")
 p.stdin.close()
 p.wait(30)
@@ -214,7 +237,7 @@ FAKE = textwrap.dedent("""\
                 else:
                     f.write(('{"count":0,"nodes":[]}' if w == "ui" else "ok 1") + "\\n")
                 f.flush(); continue
-            if mode == "err" and w not in ("nodes", "activity", "config", "settle", "quit"):
+            if mode == "err" and w not in ("nodes", "activity", "config", "settle", "quit", "events"):
                 f.write("error: nope\\n"); f.flush(); continue
             if w == "quit":
                 f.write("ok\\n"); f.flush(); os._exit(0)
