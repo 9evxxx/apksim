@@ -17,6 +17,7 @@
 #include <GLES2/gl2.h>
 #include <poll.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <setjmp.h>
@@ -658,6 +659,135 @@ static const char *check_barrier(void) {
     memset(buf, 0xa5, sizeof buf);
     pthread_join(other, NULL);
   }
+  return "ok";
+}
+
+// ---------------------------------------------------------------- unnamed semaphores, 4 mod 8
+// Issue 848: macOS's sem_init fails (ENOSYS), and a library that takes it as infallible saw sem_wait return at once.
+// Here a thread hands another a pointer to a request on its stack and blocks in sem_wait until the other has filled
+// it in and posted, 200 times; the reply must be there when the wait returns. Each request has a semaphore of its own
+// on the caller's stack, destroyed as soon as the wait returns while the poster may still be leaving sem_post (as the
+// app in the issue did). Bionic's sem_t is 16 bytes and needs only int alignment, so the semaphores sit at 4 mod 8
+// (glibc's sem_t starts with a 64-bit atomic). The caller's waits have a deadline, so a regression fails the test
+// rather than hanging the suite.
+typedef struct { sem_t *done; int id, reply; } SemRequest;
+static SemRequest *_Atomic sem_pending;
+static sem_t *sem_ready;
+
+static void *sem_server(void *p) {
+  (void)p;
+  for (int i = 0; i < 200; i++) {
+    sem_wait(sem_ready);
+    SemRequest *r = atomic_exchange(&sem_pending, NULL);
+    if (!r) return "the server was woken without a request";
+    if (i % 50 == 0) usleep(20000);  // the caller must still be waiting, its request still on its stack
+    r->reply = r->id * 3 + 1;
+    sem_post(r->done);
+  }
+  return NULL;
+}
+
+static void *sem_count_thread(void *p) {
+  sem_t *s = p;
+  for (int i = 0; i < 20000; i++) {
+    sem_wait(s);
+    counter++;
+    sem_post(s);
+  }
+  return NULL;
+}
+
+static const char *check_sem(void) {
+  _Alignas(8) unsigned char buf[4 + 3 * sizeof(sem_t)];
+  sem_t *ready = (sem_t *)(buf + 4), *done = ready + 1, *lock = ready + 2;
+  if ((uintptr_t)ready % 8 != 4) FAIL("the fixture's semaphore is not at 4 mod 8");
+  if (sem_init(ready, 0, 0)) FAIL("sem_init failed: errno %d", errno);
+  if (sem_init(done, 0, 0)) FAIL("sem_init failed: errno %d", errno);
+  int v = -1;
+  if (sem_getvalue(ready, &v) || v != 0) FAIL("sem_getvalue of a new semaphore: %d, want 0", v);
+  errno = 0;
+  if (sem_trywait(ready) != -1 || errno != EAGAIN) FAIL("sem_trywait on 0 did not fail with EAGAIN (errno %d)", errno);
+  errno = 0;
+  if (sem_init(lock, 0, 0x40000000u) != -1 || errno != EINVAL) FAIL("sem_init past SEM_VALUE_MAX did not fail with EINVAL");
+
+  sem_ready = ready;
+  pthread_t t;
+  if (pthread_create(&t, NULL, sem_server, NULL)) FAIL("pthread_create failed");
+  const char *bad = NULL;
+  // Outside the loop: after a failed wait the server may still hold the request until it is joined below.
+  _Alignas(8) unsigned char own[4 + sizeof(sem_t)];
+  sem_t *mine = (sem_t *)(own + 4);
+  SemRequest req;
+  for (int i = 0; i < 200 && !bad; i++) {
+    if (sem_init(mine, 0, 0)) { bad = "sem_init of a request's semaphore failed"; break; }
+    req = (SemRequest){mine, i, -1};
+    atomic_store(&sem_pending, &req);
+    sem_post(ready);
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    add_ms(&deadline, 10000);
+    if (sem_timedwait(mine, &deadline)) bad = errno == ETIMEDOUT ? "the reply never came" : "sem_wait failed";
+    else if (req.reply != i * 3 + 1) bad = "sem_wait returned before the other thread posted";
+    if (!bad && sem_destroy(mine)) bad = "sem_destroy right after the wait failed";
+  }
+  if (bad) {
+    // Let a server still waiting for requests leave: with none pending it returns at its next wake.
+    atomic_store(&sem_pending, NULL);
+    sem_post(ready);
+  }
+  void *served;
+  pthread_join(t, &served);
+  if (bad) FAIL("%s", bad);
+  if (served) FAIL("%s", (const char *)served);
+
+  // A count: three posts, three takes without blocking, then none.
+  for (int i = 0; i < 3; i++) sem_post(done);
+  if (sem_getvalue(done, &v) || v != 3) FAIL("sem_getvalue after three posts: %d", v);
+  for (int i = 0; i < 3; i++)
+    if (sem_trywait(done)) FAIL("sem_trywait %d of 3 failed", i + 1);
+  if (sem_trywait(done) != -1) FAIL("sem_trywait took a fourth count");
+
+  // A wall-clock deadline, and one on the monotonic clock.
+  struct timespec t0, deadline;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  clock_gettime(CLOCK_REALTIME, &deadline);
+  add_ms(&deadline, 100);
+  errno = 0;
+  int r = sem_timedwait(done, &deadline);
+  double waited = since(&t0);
+  if (r != -1 || errno != ETIMEDOUT) FAIL("sem_timedwait returned %d, errno %d, not ETIMEDOUT", r, errno);
+  if (waited < 0.08 || waited > 5) FAIL("sem_timedwait took %.3f s for 0.1 s", waited);
+  sem_post(done);
+  if (sem_timedwait(done, &deadline)) FAIL("sem_timedwait past its deadline did not take an available count");
+  struct timespec invalid = {0, 1000000000L};
+  sem_post(done);
+  if (sem_timedwait(done, &invalid)) FAIL("sem_timedwait with an invalid deadline did not take an available count");
+  errno = 0;
+  if (sem_timedwait(done, &invalid) != -1 || errno != EINVAL) FAIL("sem_timedwait with an invalid deadline blocked or did not fail with EINVAL");
+  // SEM_VALUE_MAX is bionic's 0x3fffffff: one more post is EOVERFLOW (glibc would allow up to INT_MAX).
+  sem_t *full = lock;
+  if (sem_init(full, 0, 0x3fffffff)) FAIL("sem_init at SEM_VALUE_MAX failed: errno %d", errno);
+  errno = 0;
+  if (sem_post(full) != -1 || errno != EOVERFLOW) FAIL("sem_post past SEM_VALUE_MAX did not fail with EOVERFLOW");
+  sem_destroy(full);
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  deadline = t0;
+  add_ms(&deadline, 100);
+  errno = 0;
+  r = sem_timedwait_monotonic_np(done, &deadline);  // sem_clockwait is API 30, the fixture 29
+  waited = since(&t0);
+  if (r != -1 || errno != ETIMEDOUT) FAIL("sem_timedwait_monotonic_np returned %d, errno %d, not ETIMEDOUT", r, errno);
+  if (waited < 0.08 || waited > 5) FAIL("sem_timedwait_monotonic_np took %.3f s for 0.1 s", waited);
+
+  // As a mutex for four threads.
+  if (sem_init(lock, 0, 1)) FAIL("sem_init failed: errno %d", errno);
+  enum { N = 4 };
+  pthread_t ts[N];
+  counter = 0;
+  if (start_threads(ts, N, sem_count_thread, lock, 0)) FAIL("pthread_create failed");
+  for (int i = 0; i < N; i++) pthread_join(ts[i], NULL);
+  if (counter != N * 20000L) FAIL("a semaphore as a mutex: counter %ld, want %ld", counter, N * 20000L);
+  if (sem_destroy(ready) || sem_destroy(done) || sem_destroy(lock)) FAIL("sem_destroy failed");
   return "ok";
 }
 
@@ -1491,6 +1621,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_check(JNIEnv 
                   : !strcmp(name, "cond")     ? check_cond()
                   : !strcmp(name, "threadAttr") ? check_thread_attr()
                   : !strcmp(name, "barrier")  ? check_barrier()
+                  : !strcmp(name, "sem")      ? check_sem()
                   : !strcmp(name, "setjmp")   ? check_setjmp()
                   : !strcmp(name, "zlib")     ? check_zlib()
                   : !strcmp(name, "timerfd")  ? check_timerfd()
