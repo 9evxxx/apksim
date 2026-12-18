@@ -63,7 +63,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   method's answer is not judged.
 - `Gaps`, `gaps-baseline.txt`: the gap tripwire, framework natives no shadow covers that were called (described under `InvokeDynamicSupport` below; `gaps` command, exit line).
 - `org.robolectric.android.controller.ActivityController` (apksim's copy of Robolectric 4.17's, ahead of it on the
-  class path): a configuration change that recreates an activity no longer calls `System.gc()` in a running
+  class path), two changes. First, a configuration change that recreates an activity no longer calls `System.gc()` in a running
   instance. Robolectric collects there after destroying the old activity (its activities share one base context, and
   it wants AppCompat's weak per-context caches flushed so tests do not depend on when a collection last ran): a full
   stop-the-world collection inside every rotation, appearance, locale or font-scale change, for each activity of the
@@ -74,7 +74,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   context, "appcompat: activity color=#.. vector=#.., app color=#.. vector=#.., instances N") shows the same values
   with and without the collection across appearance switches and rotations; `ci-smoke.sh` checks it. The trade is
   deliberate: a destroyed activity's native-backed objects (Bitmap pixels, renderers) now wait for the next
-  collection that reaches them, or Host.Memory's idle one, instead of going at the recreation.
+  collection that reaches them, or Host.Memory's idle one, instead of going at the recreation. Second, both
+  `configurationChange` and `recreate` instantiate the new activity through `LoadedApk.getAppFactory()` on API 28+
+  (matching `Robolectric.buildActivity`) before falling back to `ReflectionHelpers.callConstructor`, so activities
+  created via `AppComponentFactory` constructor injection (no default no-arg constructor) survive window resize,
+  configuration changes and `ActivityScenario.recreate()` (issue 867; `InjectedActivity`, `ActivityConformanceTest`
+  and `ci-smoke.sh`).
 - `org.robolectric.res.android.CppAssetManager2` (apksim's copy of Robolectric 4.17's, ahead of it on the class
   path) and `ResourceHits`: two hook lines (`GetResource`, and `GetBag(int, List)` before its cache) record every
   resource id the framework resolves, for the `deps resources` command and `crawl.py --record-deps`. Off unless
