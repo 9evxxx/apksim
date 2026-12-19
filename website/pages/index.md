@@ -13,15 +13,15 @@ hide:
 
 # Run Android APKs <span>on your Mac.</span> {#run-android-apks-on-a-mac-without-an-emulator}
 
-<p class="lead">Run an unmodified APK in one native window, without an emulator or VM. Warm launches reach the first frame in 0.2–0.5 seconds.</p>
+<p class="lead">Try the sample APK in your browser. No install required. The app runs on Cloud Run for up to five minutes. Use sample data only.</p>
 
-[Open playground ↗](site-assets/playground/index.html){ .md-button .md-button--primary }
-[Get started →](quickstart.md){ .md-button }
+[▶ Run live APK](site-assets/playground/index.html){ .md-button .md-button--primary .run-live }
+[Install apksim →](quickstart.md){ .md-button }
 
-<p class="hero-release"><a href="site-assets/playground/index.html#play">Run an app from Google Play ↗</a></p>
+<p class="hero-release"><a href="site-assets/playground/index.html#play">Use a Google Play build ↗</a></p>
 <a class="skip-demo" href="#after-demo">Skip the interactive demo</a>
 </div>
-<iframe class="try-demo" title="Interactive web version of the sample app" src="site-assets/playground/index.html?embed=1"></iframe>
+<iframe allowfullscreen class="try-demo" title="Sample app preview and live Android simulator" src="site-assets/playground/index.html?embed=1&amp;v=3"></iframe>
 </div>
 
 <div class="benchline" id="after-demo" tabindex="-1" markdown>

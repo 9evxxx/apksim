@@ -16,23 +16,37 @@
     back: "M20 12H4m7-7-7 7 7 7",
   };
   const icon = key => `<svg viewBox="0 0 24 24" class="ico" aria-hidden="true"><path d="${paths[key]}"/></svg>`;
-  // Layered, offset contours echo the sample's Material shapes.
-  const points = Array.from({length: 240}, (_, i) => {
-    const a = i * Math.PI / 120, r = 249 + 22 * Math.cos(8 * a);
-    return [Math.cos(a) * r, Math.sin(a) * r].map(x => x.toFixed(1)).join(",");
-  }).join(" ");
-  $(".orbit").innerHTML += `<defs><polygon id="petals" points="${points}"/></defs>
-    <use href="#petals" fill="url(#violet)"/>
-    ${Array.from({length:26}, (_, i) => `<use href="#petals" fill="none" stroke="white" stroke-opacity=".54" transform="rotate(${i * 1.4}) scale(${1-i*.013})"/>`).join("")}`;
   $('[data-action="theme"]').innerHTML = icon("moon");
   $('[data-action="reset"]').innerHTML = icon("reset");
-  $(".expand").innerHTML = icon("expand");
+  const studio = $(".studio");
+  const expand = $(".expand");
+  function showSize() {
+    const large = !!document.fullscreenElement || studio.classList.contains("enlarged");
+    const label = large ? "Close" : "Expand";
+    expand.innerHTML = icon(large ? "back" : "expand") + label;
+    expand.title = label + " demo";
+  }
+  async function toggleSize() {
+    if (document.fullscreenElement) return document.exitFullscreen();
+    if (!studio.classList.contains("enlarged") && document.fullscreenEnabled) {
+      try { await studio.requestFullscreen(); return; } catch { /* Use the inline layout below. */ }
+    }
+    // Mobile browsers without fullscreen can grow the same frame without losing the demo state.
+    const large = studio.classList.toggle("enlarged");
+    window.frameElement?.classList.toggle("large-demo", large);
+    showSize();
+    (window.frameElement || studio).scrollIntoView({block:"center"});
+  }
+  document.addEventListener("fullscreenchange", showSize);
+  showSize();
+  studio.addEventListener("pointerdown", () => studio.classList.add("used"), {once:true});
+  studio.addEventListener("keydown", () => studio.classList.add("used"), {once:true});
 
   const cities = ["Lisbon","Kyoto","Reykjavik","Marrakesh","Oaxaca","Hanoi","Tbilisi","Valparaiso","Bergen","Cape Town"];
   const places = Array.from({length:100}, (_, i) => ({
     id:i+1, city:cities[i % cities.length], days:2 + ((i+1) * 7) % 12,
   }));
-  const tabs = {Home:"Tap a heart to save", Trips:"Tap a trip to rename", Settings:"Switch the app theme", Shader:"Tap to remix"};
+  const tabs = {Home:"Tap a heart to save a place", Trips:"Tap a trip to rename", Settings:"Switch the app theme", Shader:"Tap to remix"};
   const fresh = () => ({tab:"Home", count:0, saved:new Set(), onlySaved:false, query:"", detail:null,
     bookings:[], trips:["Italian vacation","Tokyo weekend","Alps ski trip"], note:"", dark:false});
   let state = fresh(), toastTimer;
@@ -110,7 +124,8 @@
   }
   function render() {
     $("#toast").textContent = "";
-    $("#hint").textContent = state.detail ? "Plan a sample trip" : tabs[state.tab];
+    $("#hint").textContent = state.detail ? "Plan a sample trip" :
+      state.tab === "Home" && state.onlySaved ? "Try the Trips tab below" : tabs[state.tab];
     applyTheme();
     $("nav").innerHTML = Object.keys(tabs).map(tab => `<button aria-pressed="${state.tab===tab}" data-action="tab" data-tab="${tab}">${icon(tab)}${tab}</button>`).join("");
     $("#fab").hidden = !!state.detail || state.tab !== "Home";
@@ -145,6 +160,7 @@
       menu(false);
       $('[data-action="menu"]').focus();
     } else if (state.detail) back();
+    else if (studio.classList.contains("enlarged")) toggleSize();
   });
   document.addEventListener("click", e => {
     const button = e.target.closest("[data-action]");
@@ -155,6 +171,7 @@
     const id = Number(button.dataset.id);
     const scroll = screen.scrollTop;
     switch (action) {
+      case "expand": return toggleSize();
       case "theme":
         state.dark = !state.dark;
         applyTheme();
@@ -163,6 +180,7 @@
       case "tab": state.tab = tab; state.detail = null; break;
       case "reset": state = fresh(); break;
       case "count":
+        $("#hint").textContent = "Try searching for Kyoto";
         $(".counter strong").textContent = "FAB clicks: " + ++state.count;
         $(".counter").style.setProperty("--angle", (state.count * 30) + "deg");
         return;
@@ -182,6 +200,7 @@
         if (state.saved.has(id)) state.saved.delete(id); else state.saved.add(id);
         button.setAttribute("aria-pressed",String(state.saved.has(id)));
         if (!state.detail) {
+          $("#hint").textContent = state.saved.size ? "Open Saved to see your places" : tabs.Home;
           $("#saved").innerHTML = icon("heart") + "Saved " + state.saved.size;
           if (state.onlySaved) { list(); $("#saved").focus({preventScroll:true}); }
         }

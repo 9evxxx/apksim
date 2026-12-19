@@ -262,9 +262,15 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   places in sync with the test app. Check search, saving, trips, reset, theme, keyboard navigation and reduced
   motion in both layouts. The home page has a skip link. Tab visits a single row and its heart, the arrow keys
   change rows and Back or Escape restores the selected place. The frame follows the parent’s palette toggle.
-  The phone pair is the fallback with scripts disabled.
+  Expand uses fullscreen or grows the current frame in place, keeping the app state. The inline layout
+  stays non-modal. Escape closes a menu or a place before shrinking the frame. The phone pair is the
+  fallback with scripts disabled.
   `launch.js` accepts a Play details link or package name and formats arguments for `apksim-play.py`, a local
-  helper downloaded by the visitor. No remote simulator is provisioned. For the sample it fetches the latest
+  helper. The command downloads from the matching site version on apksim.dev to a temporary file, verifies
+  its SHA-256 and removes it on exit. A mismatch asks the visitor to reload and copy again. Keep the
+  digest in `launch.js` in sync with `shasum -a 256 website/assets/playground/apksim-play.py`. The docs
+  check compares the digest and runs the command with matching and mismatched downloads. A manual link requests the original filename
+  with Content-Disposition. The helper runs locally. For the sample it fetches the latest
   release APK from GitHub. For a connected device it checks the recorded installer and copies the APKs named
   by `pm path` (a filter, no guarantee of safety). For a publisher it uses Application Default Credentials
   locally to download the first available universal APK for a specific bundle from the Play Developer API.
@@ -273,6 +279,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   keeps its usual caches. `scripts/playground-check.py` tests both Play sources, sample download, local launch
   and the form and helper’s argument checks offline in docs CI (Python and Node). Check the real sample by
   running the helper with `sample` and rotating the app.
+  Revalidate playground HTML, JS and CSS together. Versioned queries drop script copies cached before
+  revalidation was enabled. The first demo script expects the old markup and leaves the new preview empty.
+  **Live sample.** Only an explicit click opens the Cloud Run socket in `live.js`. The preview remains in
+  memory so Stop or a failed connection can restore it. A rejected socket, interrupted stream or 20 s wait
+  for a first frame restores the preview and a local install link. There is no automatic retry on denial.
+  The service streams only the bundled sample. Play builds stay local. `scripts/playground-live-check.cjs` exercises decoder fallback, Stop and restart offline.
+  `docker/playground/build.sh` builds the gateway and `docker/playground/check.py` checks its
+  stream, immediate restart and idle expiry. See releases-and-linux.md "Cloud Run sample" for measurements.
   The workflow builds on pull requests that touch a source, and deploys every version on a push to `main` that
   touches one and whenever a release is published (which is what moves `/latest/`). Its `build` job is not a required
   check (ci.yml skips its jobs for these paths), so look at it before merging a docs change.

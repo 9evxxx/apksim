@@ -23,7 +23,22 @@
         args.push(version);
       }
     }
-    return {text:"python3 -I ~/Downloads/apksim-play.py " + args.join(" ")};
+    // Run only this revision of the helper. The docs check compares the digest to the shipped file.
+    const digest = "1d4e8d8d2952bff154ed1c42de9a368a8e629182c95b7b9f3193b1ebd5251119";
+    // Use only the site's version segment in shell text, never the host, query or arbitrary path.
+    const site = /^\/(latest|dev|[0-9]+\.[0-9]+\.[0-9]+)\//.exec(globalThis.location?.pathname)?.[1] || "latest";
+    const text = `(
+  set -e
+  helper=$(mktemp)
+  trap 'rm -f "$helper"' EXIT INT HUP TERM
+  curl -fsS --proto '=https' --max-time 30 https://apksim.dev/${site}/site-assets/playground/apksim-play.py -o "$helper"
+  echo "${digest}  $helper" | shasum -a 256 -c - || {
+    echo "Helper version mismatch. Reload the playground and copy the command again." >&2
+    exit 1
+  }
+  python3 -I "$helper" ${args.join(" ")}
+)`;
+    return {text};
   }
 
   if (typeof module !== "undefined" && module.exports) {
@@ -36,8 +51,11 @@
   const source = () => form.elements.source.value;
   const command = document.querySelector(".command code");
   function select() {
-    $("ready").hidden = true;
-    $("copy").textContent = "Copy";
+    const sample = source() === "sample";
+    $("prepare").hidden = sample;
+    $("ready").hidden = !sample;
+    command.textContent = sample ? launchCommand("sample").text : "";
+    $("copy").textContent = "Copy launch command";
     $("error").textContent = "";
     $("sample").hidden = source() !== "sample";
     $("play").hidden = source() === "sample";
@@ -46,6 +64,7 @@
   }
 
   form.addEventListener("input", select);
+  window.addEventListener("pageshow", select);
   form.addEventListener("submit", event => {
     event.preventDefault();
     select();
@@ -59,19 +78,20 @@
     }
     command.textContent = result.text;
     $("ready").hidden = false;
-    $("ready").querySelector("h2").focus();
+    $("copy").focus();
   });
   $("copy").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(command.textContent);
-      $("copy").textContent = "Copied";
+      $("copy").textContent = "Copied — paste into Terminal";
     } catch {
+      $("steps").open = true;
       const range = document.createRange();
       range.selectNodeContents(command);
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      $("copy").textContent = "Press ⌘C";
+      $("copy").textContent = "Command selected — press ⌘C";
     }
   });
   if (location.hash === "#play") form.elements.source.value = "device";
