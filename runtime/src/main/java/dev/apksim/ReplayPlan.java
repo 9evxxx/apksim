@@ -2,8 +2,10 @@ package dev.apksim;
 
 import dev.apksim.serve.ApkSigners;
 import dev.apksim.serve.Json;
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -70,13 +72,14 @@ public final class ReplayPlan {
   }
 
   static final String USAGE = "usage: apksim replay [--apk APK] [--live-network] [--loose] [--out DIR] [--compare all|end|none]"
-      + " [--threshold N] [--journey] [--input all|none] [--secrets store|FILE|off] [APKSIM OPTIONS...] BUNDLE.apkrec";
+      + " [--threshold N] [--until-ms N] [--journey] [--input all|none] [--secrets store|FILE|off] [APKSIM OPTIONS...] BUNDLE.apkrec";
 
   static List<String> plan(String[] args, Path state) throws Exception {
     String apkArg = null;
     String outArg = null;
     String compare = "all";
     String threshold = null;
+    Long until = null;
     boolean live = false;
     boolean journey = false;
     boolean loose = false;
@@ -88,6 +91,15 @@ public final class ReplayPlan {
         case "--apk" -> apkArg = need(args, ++i);
         case "--live-network" -> live = true;
         case "--journey" -> journey = true;
+        case "--until-ms" -> {
+          String ms = need(args, ++i);
+          try {
+            until = Long.parseLong(ms);
+            if (until < 0) throw new NumberFormatException();
+          } catch (NumberFormatException e) {
+            throw new Refused("--until-ms takes a non-negative number of milliseconds from the checkpoint");
+          }
+        }
         case "--loose" -> loose = true;
         case "--input" -> {
           input = need(args, ++i);
@@ -122,6 +134,8 @@ public final class ReplayPlan {
       String pkg = String.valueOf(m.get("package"));
       if (!pkg.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")) throw new Refused("bad package in the manifest: " + pkg);
 
+      if (until != null && input.equals("none")) throw new Refused("--until-ms needs the input journal enabled");
+      long cutoff = until == null ? -1 : cutoffUptime(z, cp, map(m.get("window")), until);
       Path apk = apk(m, bundle, apkArg);
 
       // The bundle's parts, where the instance reads them; the data into a slot of its own.
@@ -183,6 +197,10 @@ public final class ReplayPlan {
       if (threshold != null) p.setProperty("threshold", threshold);
       if (journey) p.setProperty("journey", "true");
       p.setProperty("input", input);
+      if (until != null) {
+        p.setProperty("untilMs", until.toString());
+        p.setProperty("cutoffUptime", Long.toString(cutoff));
+      }
       p.setProperty("network", har ? "har" : live ? "live" : "live (the recording has no net channel)");
       p.setProperty("data", data != null ? "restored" : "none in the bundle");
       java.io.ByteArrayOutputStream planned = new java.io.ByteArrayOutputStream();
@@ -239,6 +257,43 @@ public final class ReplayPlan {
       launch.add(apk.toString());
       return launch;
     }
+  }
+
+  /** The viewer scrubs by wall time (w), the Host dispatches by uptime (t). Interpolate between
+   * the two surrounding samples, including the checkpoint and save at the ends of the journal. */
+  private static long cutoffUptime(ZipFile z, Map<String, Object> cp, Map<String, Object> window, long until)
+      throws IOException, Refused {
+    long start = (long) dnum(cp.get("wall"));
+    long end = window == null ? 0 : (long) dnum(window.get("to"));
+    if (start <= 0 || end < start) throw new Refused("--until-ms needs a dated checkpoint and window");
+    if (until > end - start) throw new Refused("--until-ms is past the recording's end (+" + (end - start) + " ms)");
+    long selected = start + until;
+    long before = start, after = end;
+    long base = (long) dnum(cp.get("uptime"));
+    long lo = base, hi = window.get("uptimeAtSave") instanceof Number n ? n.longValue() : -1;
+    ZipEntry journal = z.getEntry("input.jsonl");
+    if (journal != null) {
+      try (BufferedReader lines = new BufferedReader(new InputStreamReader(z.getInputStream(journal), StandardCharsets.UTF_8))) {
+        for (String line; (line = lines.readLine()) != null; ) {
+          if (line.isBlank()) continue;
+          Map<String, Object> event = map(Json.parse(line));
+          if (event == null || !(event.get("t") instanceof Number time) || !(event.get("w") instanceof Number wall)
+              || wall.longValue() <= 0) throw new Refused("--until-ms needs dated input events");
+          long w = wall.longValue(), t = time.longValue();
+          if (t < base) continue;
+          if (w <= selected && w >= before) {
+            before = w;
+            lo = t;
+          } else if (w > selected && (w < after || w == after && hi < 0)) {
+            after = w;
+            hi = t;
+          }
+        }
+      }
+    }
+    if (selected == before) return lo;
+    if (hi < 0) return lo + (selected - before);  // older recording with no uptimeAtSave
+    return lo + Math.round((double) (selected - before) / (after - before) * Math.max(0, hi - lo));
   }
 
   /** The passwords to type, which main() hands to the launcher on a pipe, never in the launch's arguments. */

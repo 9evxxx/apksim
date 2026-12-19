@@ -71,6 +71,8 @@ final class Replay {
   private final Map<String, Object> checkpoint;
   private final long cpUptime;
   private final long cpWall;
+  /** Optional trace viewer position in milliseconds from the checkpoint, on the recorder's wall clock. */
+  private final long untilMs;
   private final long endUptime;
   private final long windowTo;
   private final List<Item> items = new ArrayList<>();
@@ -103,6 +105,8 @@ final class Replay {
   private long quietSince;
   private String result;  // null while running
   private int pointers;
+  private SimWindow.Event lastTouch;
+  private boolean cutoffCompared;
   /** Characters the journal left out (password fields, pasted text), typed here as `x`. */
   private int leftOut;
   /** What the app asked of the recorded network (Net.replayReport), once the replay is over; null with a live network. */
@@ -123,8 +127,10 @@ final class Replay {
     cpUptime = (long) num(checkpoint.get("uptime"));
     cpWall = (long) num(checkpoint.get("wall"));
     Map<String, Object> window = ReplayPlan.map(manifest.get("window"));
-    endUptime = window != null && window.get("uptimeAtSave") != null ? (long) num(window.get("uptimeAtSave")) : -1;
-    windowTo = window != null && window.get("to") != null ? (long) num(window.get("to")) : 0;
+    untilMs = Long.parseLong(plan.getProperty("untilMs", "-1"));
+    endUptime = untilMs >= 0 ? Long.parseLong(plan.getProperty("cutoffUptime"))
+        : window != null && window.get("uptimeAtSave") != null ? (long) num(window.get("uptimeAtSave")) : -1;
+    windowTo = untilMs >= 0 ? cpWall + untilMs : window != null && window.get("to") != null ? (long) num(window.get("to")) : 0;
     compareMode = plan.getProperty("compare", "all");
     Path avi = dir.resolve("screen.avi");
     movie = Files.isRegularFile(avi) && !compareMode.equals("none") ? Movie.read(avi, dir.resolve("screen-times.txt"),
@@ -165,6 +171,7 @@ final class Replay {
           long at = (long) num(m.get("t"));
           long wall = (long) num(m.get("w"));
           if (at < cpUptime) continue;  // from before the checkpoint (none are saved, but an older bundle might)
+          if (untilMs >= 0 && wall > windowTo) continue;
           if (m.get("cmd") instanceof List<?> c) {
             String[] a = c.stream().map(String::valueOf).toArray(String[]::new);
             if (a.length == 0) continue;
@@ -393,6 +400,8 @@ final class Replay {
       if (journey != null) journey.event(e, it.t - cpUptime);
       if (e.type() == SimWindow.DOWN || e.type() == SimWindow.TOUCH2_DOWN) pointers++;
       else if (e.type() == SimWindow.UP || e.type() == SimWindow.CANCEL || e.type() == SimWindow.TOUCH2_UP) pointers = Math.max(0, pointers - 1);
+      if (e.type() == SimWindow.DOWN || e.type() == SimWindow.MOVE || e.type() == SimWindow.TOUCH2_DOWN
+          || e.type() == SimWindow.TOUCH2_MOVE) lastTouch = e;
       dispatched++;
       // (The journey above has the placeholder.) Into a password field only: a bundle someone else made could otherwise
       // have the password typed where it is shown or sent.
@@ -405,6 +414,22 @@ final class Replay {
     // changed the screen); only --input none (journey.py's start) skips it.
     long end = endUptime >= 0 && !"none".equals(plan.getProperty("input")) ? endUptime - cpUptime : 0;
     if (now - base < end) return null;
+    if (untilMs >= 0) {
+      // Compare once, before a synthetic cancel can clear the recorded pressed state.
+      if (!cutoffCompared && !compareMode.equals("none")) {
+        compare(host, "cutoff", windowTo, now - base);
+        cutoffCompared = true;
+      }
+      // Return to the Host to dispatch the cancel before the next turn announces the handoff.
+      if (pointers > 0) {
+        pointers = 0;
+        notes.add("cancelled the active touch at the replay cutoff");
+        return new SimWindow.Event(SimWindow.CANCEL, lastTouch.x(), lastTouch.y(), 0);
+      }
+      // Hand off immediately. Waiting for quiet could run a timer well past the selected moment.
+      finish(host);
+      return null;
+    }
     long real = System.nanoTime();
     if (endSince == 0) {
       endSince = real;
@@ -787,6 +812,7 @@ final class Replay {
     m.put("checkpoint", checkpoint.get("id"));
     m.put("network", plan.getProperty("network"));
     m.put("data", plan.getProperty("data"));
+    if (untilMs >= 0) m.put("untilMs", untilMs);
     m.put("events", items.size());
     m.put("done", next);
     m.put("threshold", Math.round(threshold));
