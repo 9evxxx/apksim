@@ -111,6 +111,7 @@ final class HwRenderer {
       lastPresent = t2;
       // Gaps longer than this are the app having nothing to draw, not slow frames.
       if (interval < 100_000_000L) intervals[(int) (intervalCount++ % intervals.length)] = interval;
+      dev.apksim.gpu.TrackedRuntimeShader.rasterBusy = false;
       idle.release();
     }
   }
@@ -216,6 +217,7 @@ final class HwRenderer {
       }
       signalSynced();
     });
+    dev.apksim.gpu.TrackedRuntimeShader.rasterBusy = true;
     go.release();
     try {
       // The callback fires after HWUI has taken its copy; the timeout is only a safety net.

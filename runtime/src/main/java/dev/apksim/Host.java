@@ -231,6 +231,8 @@ public class Host {
     firstFrame = true;
     boolean closed = false;
     long emptySince = 0;
+    long exitAfterSettleMs = Long.getLong("apksim.exitAfterSettleMs", 0L);
+    long exitAfterSettleAt = 0L;
     while (!closed) {
       try {
         turnWakes = wakeCount.get();  // a wake from here on cuts this turn's idleWait short
@@ -484,7 +486,14 @@ public class Host {
               Timing.done();
               exit(0, "--exit-after-first-frame");
             }
+            if (exitAfterSettleMs > 0) {
+              exitAfterSettleAt = System.nanoTime() + exitAfterSettleMs * 1_000_000L;
+            }
           }
+        }
+        if (exitAfterSettleAt != 0L && System.nanoTime() >= exitAfterSettleAt) {
+          Timing.done();
+          exit(0, "apksim.exitAfterSettleMs");
         }
         // A `ui tree` asked for from the control channel is captured here, after this turn's frame: the main thread has
         // the rest of the frame interval for it (Inspect).
@@ -507,7 +516,7 @@ public class Host {
             && (controls.hidden() || !needsFrame(roots));
         // A replay's journal has its next event due at a time of its own, which idleWait does not know: no idle sleep
         // until it is done (a sleep of up to IDLE_SLEEP_MAX_MS would delay events recorded closer together than that).
-        boolean quiet = idleSleep && still && (replay == null || replay.done());  // -Dapksim.idleSleep=false: the 2 ms poll, but Host.Memory still sees stillness
+        boolean quiet = idleSleep && still && exitAfterSettleAt == 0L && (replay == null || replay.done());  // -Dapksim.idleSleep=false: the 2 ms poll, but Host.Memory still sees stillness
         // Not a turn that drew or has a frame coming: render() has cleared the dirty flags quiet reads, so a screen that
         // animates without input would otherwise count as still.
         memory.tick(still && frames == framesAtTurnStart && ShadowChoreographer.getNextVsyncTimeNanos() == 0, firstFrame, hw);
@@ -1028,6 +1037,10 @@ public class Host {
     private int lastPressure = -1;
     /** While idle, a footprint this far above what the last trim left is trimmed again, at most every 10 s. */
     private static final long RETRIM = 16 << 20;
+    /** Footprint rise above the last full trim (allowing for young gen) before another idle full trim runs. */
+    private static final long FULL_RETRIM_GROWTH = 32L << 20;
+    /** Minimum interval between idle full trims so steady-state apps never repeat full GCs every 3 s. */
+    private static final long FULL_RETRIM_COOLDOWN_NANOS = 30_000_000_000L;
     /** HeapTrim has been told this still period is idle. */
     private boolean trimmed;
     /** Whether the one-time post-startup full idle trim has run (compacts Tenured startup garbage and SoftRefs). */
@@ -1035,6 +1048,10 @@ public class Host {
     private long trimAt;
     /** The footprint the last trim left (read a second after it), -1 until then. */
     private long trimFloor = -1;
+    /** The footprint left after the last full idle trim, and when it ran. */
+    private long lastFullTrimFp = -1;
+    private long lastFullTrimAt;
+    private boolean pendingFullFloor;
 
     /**
      * @param launching before the first frame: nothing is collected then (a full collection is 50-150 ms of the time
@@ -1054,8 +1071,15 @@ public class Host {
         trimAt = now;
         trimFloor = -1;
         if (IDLE_GPU_TRIM) trimGpuAndHwui(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, hw);
-        boolean full = !firstIdleDone && !"false".equals(System.getProperty("apksim.idleFullTrim"));
+        long idleFp = firstIdleDone && lastFullTrimFp > 0 && now - lastFullTrimAt >= FULL_RETRIM_COOLDOWN_NANOS
+            ? Footprint.bytes() : -1;
+        boolean grew = idleFp > 0 && idleFp - lastFullTrimFp > FULL_RETRIM_GROWTH;
+        boolean full = (!firstIdleDone || grew) && !"false".equals(System.getProperty("apksim.idleFullTrim"));
         firstIdleDone = true;
+        if (full) {
+          lastFullTrimAt = now;
+          pendingFullFloor = true;
+        }
         HeapTrim.idle(full);
       } else if (trimmed && IDLE_GPU_TRIM && hw != null && !hw.isSurfaceTrimmed()
           && TRIM_AFTER_NANOS > 0 && now - busySince > TRIM_AFTER_NANOS) {
@@ -1075,13 +1099,20 @@ public class Host {
         // An idle app still allocates a little (timers, its own polling, a cache sweep), so eden's pages fill with
         // garbage again, slowly.
         if (trimFloor < 0) {
-          if (now - trimAt > 1_500_000_000L) trimFloor = fp;
+          if (now - trimAt > 1_500_000_000L) {
+            trimFloor = fp;
+            if (pendingFullFloor) {
+              lastFullTrimFp = fp;
+              pendingFullFloor = false;
+            }
+          }
         } else if (fp - trimFloor > RETRIM && now - trimAt > 10_000_000_000L) {
           trimAt = now;
           trimFloor = -1;
           HeapTrim.idle();
         } else {
           trimFloor = Math.min(trimFloor, fp);
+          if (lastFullTrimFp > 0 && fp > 0) lastFullTrimFp = Math.min(lastFullTrimFp, fp);
         }
       }
       boolean idleGrowth = GROWTH > 0 && now - busySince > 2_000_000_000L && fp - baseline > GROWTH;
@@ -1105,6 +1136,8 @@ public class Host {
       }
       // Native memory goes when the Cleaners run, just after: measured again from the next check.
       baseline = -1;
+      lastFullTrimAt = now;
+      if (after > 0) lastFullTrimFp = lastFullTrimFp > 0 ? Math.min(lastFullTrimFp, after) : after;
     }
 
     /**

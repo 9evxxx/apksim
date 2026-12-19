@@ -10,11 +10,12 @@ import java.util.Iterator;
 import java.util.Map;
 
 /**
- * Scaled bitmap draws resampled on Metal. HWUI here samples a scaled bitmap with Skia's CPU pipeline, about 10 ns a
- * pixel: map and photo tiles drawn scaled took most of a frame (a map screen, ~9 ms per full-screen layer), and a
- * full-screen ImageView or BitmapDrawable background on a 2560x1600 tablet ~20 ms. Here a draw of a bitmap scaled to
- * w x h device pixels gets a copy already that size, made once on the GPU with the same bilinear sampling, which HWUI
- * then draws 1:1 as a plain blit. Every recorded drawBitmap reaches it ({@link ShadowGpuRecordingCanvas}: framework
+ * Scaled bitmap draws cached at their destination size via native CPU bilinear resampling ({@link GpuNative#resampleCpu},
+ * avoiding Metal initialization for bitmap-only screens). HWUI here samples a scaled bitmap with Skia's CPU pipeline,
+ * about 10 ns a pixel: map and photo tiles drawn scaled took most of a frame (a map screen, ~9 ms per full-screen
+ * layer), and a full-screen ImageView or BitmapDrawable background on a 2560x1600 tablet ~20 ms. Here a draw of a
+ * bitmap scaled to w x h device pixels gets a copy already that size, made once with matching bilinear sampling, which
+ * HWUI then draws 1:1 as a plain blit. Every recorded drawBitmap reaches it ({@link ShadowGpuRecordingCanvas}: framework
  * Views and app code alike). Copies are kept while they are drawn. They are made for every size asked for in the
  * frame a bitmap is first drawn (a View records its background once and HWUI redraws that recording every frame, so
  * there is no second ask), and after that only for a size and content asked for again within a few frames, so a zoom
@@ -34,7 +35,7 @@ public final class GpuBitmaps {
       && !Boolean.getBoolean("apksim.noGpu") && !dev.apksim.Snapshot.ON && dev.apksim.HostOs.MAC
       && System.getProperty("apksim.instrument") == null;
   private static final int MIN_PIXELS = 64 * 64;
-  private static final long BUDGET_BYTES = 96L << 20;
+  private static final long BUDGET_BYTES = 32L << 20;
   /** Frames a copy or an uploaded source survives without being drawn. */
   private static final int KEEP_FRAMES = 120;
   /** A size asked for again within this many frames gets a copy. */
@@ -81,10 +82,12 @@ public final class GpuBitmaps {
   private static final Map<Integer, long[]> DRAWN = new HashMap<>();
   /** Uploaded originals by identity hash, within their own budget of SOURCE_BUDGET_BYTES. */
   private static final Map<Integer, Source> SOURCES = new HashMap<>();
-  private static final long SOURCE_BUDGET_BYTES = 96L << 20;
+  private static final long SOURCE_BUDGET_BYTES = 32L << 20;
   private static long sourceBytes;
   private static final android.graphics.ColorSpace SRGB = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB);
   private static ByteBuffer scratch;
+  private static ByteBuffer srcScratch;
+  private static long lastScratchFrame;
   private static long frame;
   private static long bytes;
 
@@ -139,16 +142,26 @@ public final class GpuBitmaps {
     if (bytes + (long) w * h * 4 > BUDGET_BYTES && !makeRoom((long) w * h * 4)) {
       return Reason.bitmapBudget.reject();
     }
-    Source s = source(b, key.generation());
-    if (s == null) {
-      return Reason.bitmapSource.reject();
-    }
-    ByteBuffer out = scratchFor(w * h * 4);
-    if (!GpuNative.resample(s.texture, sl, st, (sr - sl) / (float) w, (sb - st) / (float) h, w, h, out)) return Reason.bitmapResample.reject();
+    GpuNative.ensureLoaded();
     Bitmap scaled = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-    out.position(0).limit(w * h * 4);
-    scaled.copyPixelsFromBuffer(out);
-    out.clear();
+    boolean ok;
+    synchronized (SCRATCH_LOCK) {
+      ByteBuffer srcPixels = srcScratchFor(b.getByteCount());
+      b.copyPixelsToBuffer(srcPixels);
+      ByteBuffer out = scratchFor(w * h * 4);
+      ok = GpuNative.resampleCpu(srcPixels, b.getWidth(), b.getHeight(), b.getRowBytes(),
+          sl, st, (sr - sl) / (float) w, (sb - st) / (float) h, w, h, out);
+      srcPixels.clear();
+      if (ok) {
+        out.position(0).limit(w * h * 4);
+        scaled.copyPixelsFromBuffer(out);
+      }
+      out.clear();
+    }
+    if (!ok) {
+      scaled.recycle();
+      return Reason.bitmapResample.reject();
+    }
     // An opaque source stays opaque, which keeps HWUI on its faster opaque blit.
     scaled.setHasAlpha(b.hasAlpha());
     e = new Entry(scaled);
@@ -201,10 +214,12 @@ public final class GpuBitmaps {
     GpuNative.ensureLoaded();
     long texture = GpuNative.newInput(b.getWidth(), b.getHeight());
     if (texture == 0) return null;
-    ByteBuffer pixels = scratchFor(b.getByteCount());
-    b.copyPixelsToBuffer(pixels);
-    GpuNative.upload(texture, pixels, b.getRowBytes());
-    pixels.clear();
+    synchronized (SCRATCH_LOCK) {
+      ByteBuffer pixels = scratchFor(b.getByteCount());
+      b.copyPixelsToBuffer(pixels);
+      GpuNative.upload(texture, pixels, b.getRowBytes());
+      pixels.clear();
+    }
     s = new Source(texture, generation, need);
     s.used = frame;
     SOURCES.put(id, s);
@@ -235,15 +250,47 @@ public final class GpuBitmaps {
     return sourceBytes + need <= SOURCE_BUDGET_BYTES;
   }
 
+  private static final Object SCRATCH_LOCK = new Object();
+
   private static ByteBuffer scratchFor(int bytes) {
-    if (scratch == null || scratch.capacity() < bytes) scratch = ByteBuffer.allocateDirect(Math.max(bytes, 1 << 20)).order(ByteOrder.nativeOrder());
+    lastScratchFrame = frame;
+    if (scratch == null || scratch.capacity() < bytes) {
+      ByteBuffer old = scratch;
+      scratch = null;
+      dev.apksim.DirectBuffers.free(old);
+      scratch = ByteBuffer.allocateDirect(Math.max(bytes, 1 << 20)).order(ByteOrder.nativeOrder());
+    }
     scratch.clear();
     return scratch;
+  }
+
+  private static ByteBuffer srcScratchFor(int bytes) {
+    lastScratchFrame = frame;
+    if (srcScratch == null || srcScratch.capacity() < bytes) {
+      ByteBuffer old = srcScratch;
+      srcScratch = null;
+      dev.apksim.DirectBuffers.free(old);
+      srcScratch = ByteBuffer.allocateDirect(Math.max(bytes, 1 << 20)).order(ByteOrder.nativeOrder());
+    }
+    srcScratch.clear();
+    return srcScratch;
+  }
+
+  private static void freeScratch() {
+    synchronized (SCRATCH_LOCK) {
+      ByteBuffer oldScratch = scratch;
+      scratch = null;
+      dev.apksim.DirectBuffers.free(oldScratch);
+      ByteBuffer oldSrc = srcScratch;
+      srcScratch = null;
+      dev.apksim.DirectBuffers.free(oldSrc);
+    }
   }
 
   /** Once a frame, on the main thread: lets go of copies and sources no longer drawn. */
   static void tick() {
     frame++;
+    if ((scratch != null || srcScratch != null) && frame - lastScratchFrame >= 2) freeScratch();
     release(frame - KEEP_FRAMES);
   }
 
@@ -275,10 +322,9 @@ public final class GpuBitmaps {
    * drops direct GPU scratch buffers, and drains pooled Metal render targets. Main thread only.
    */
   public static void trim() {
-    release(frame);
-    scratch = null;
-    GpuRenderNode.trimIdle();
     TrackedRuntimeShader.trimIdle();
+    release(frame);
+    freeScratch();
     GpuNative.trimPools();
   }
 
