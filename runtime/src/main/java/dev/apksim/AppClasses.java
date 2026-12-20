@@ -82,6 +82,11 @@ final class AppClasses {
   private final Map<String, CompletableFuture<Ahead>> inFlight = new ConcurrentHashMap<>();
   private final Set<String> asked = ConcurrentHashMap.newKeySet();
   private final ClassLoader loader = ClassLoader.getSystemClassLoader();
+  /**
+   * For DEX code the app loads at run time ({@link DexLoading}): the loader its classes are defined in, which is asked
+   * about the classes they name (its parents', the app's, another loaded file's). Weak, as the loader owns this.
+   */
+  private final java.lang.ref.WeakReference<ClassLoader> resolver;
   private final Path apkPath;
   /**
    * The base APK, then its splits when the app is a set of them (Splits): DEX files are looked up in that order, as
@@ -135,6 +140,7 @@ final class AppClasses {
     this.root = root;
     this.target = target;
     this.hintName = hintName;
+    this.resolver = null;
     if (async) {
       Thread init = new Thread(this::initSafe, "apksim-dex-init");
       init.setDaemon(true);
@@ -144,7 +150,78 @@ final class AppClasses {
     }
   }
 
+  /**
+   * DEX files the app handed a class loader at run time, already read: no APK, no class cache (each launch translates
+   * what it loads of them again) and nothing on the class path. {@link DexLoading} defines what {@link #translate}
+   * returns in the app's own loader.
+   */
+  private AppClasses(List<ByteBuffer> dexData, ClassLoader resolver) {
+    this.apkPath = null;
+    this.apks = List.of();
+    this.root = "/isolated/";
+    this.target = null;
+    this.hintName = null;
+    this.resolver = new java.lang.ref.WeakReference<>(resolver);
+    for (ByteBuffer data : dexData) {
+      DexFile dex = new DexFile(data);
+      dexes.add(dex);
+      defsByType.add(dex.classDefsByType());
+      dexNames.add("classes" + (dexes.size() == 1 ? "" : dexes.size()) + ".dex");
+      dexCrcs.add(dex.i32(8));
+    }
+    // What the app's own classes keep (kotlin-reflect reads it), these keep too: the app may reflect on them.
+    AppClasses app = activeApp;
+    boolean appStrips = true;
+    if (app != null) {
+      app.ensureReady();
+      appStrips = app.stripKotlinMetadata;
+    }
+    stripKotlinMetadata = appStrips && shouldStripKotlinMetadata();
+    ready.countDown();
+    LOADED_BY.computeIfAbsent(resolver, l -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(this);
+  }
+
+  static AppClasses loadedAtRunTime(List<ByteBuffer> dexData, ClassLoader resolver) {
+    return new AppClasses(dexData, resolver);
+  }
+
+  /**
+   * The files loaded at run time by the loader that defines their classes, in its path's order. A path's files name
+   * each other's classes, and one is asked about another's here, without loading the class: loading it translates it,
+   * which asks about the class that is being translated, and that waited for itself. Weak, as the loader owns them.
+   */
+  private static final Map<ClassLoader, List<AppClasses>> LOADED_BY =
+      java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+  /** Another file of the same loader that defines the class ("a/b/C"), or null. */
+  private AppClasses sibling(String internalName) {
+    ClassLoader of = resolver == null ? null : resolver.get();
+    List<AppClasses> all = of == null ? null : LOADED_BY.get(of);
+    if (all == null) return null;
+    for (AppClasses a : all) {
+      if (a != this && a.find(internalName) != null) return a;
+    }
+    return null;
+  }
+
   private static volatile AppClasses activeApp;
+  /** The app's classes and, in a test run, the test APK's: what is on the class path. */
+  private static final List<AppClasses> INSTALLED = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+  /** Whether the app or its test APK defines the class ("a/b/C"). */
+  static boolean installedHas(String internalName) {
+    for (AppClasses a : INSTALLED) {
+      if (a.find(internalName) != null) return true;
+    }
+    return false;
+  }
+
+  private static dev.apksim.dex.Hierarchy.Shape installedShape(String cls, String name, String desc) {
+    for (AppClasses a : INSTALLED) {
+      if (a.find(cls) != null) return a.shape(cls, name, desc);
+    }
+    return null;
+  }
 
   static void onFirstFrame() {
     firstFrame = true;
@@ -636,12 +713,15 @@ final class AppClasses {
     int[] at = find(owner);
     if (at != null) return (dexes.get(at[0]).classAccess(at[1]) & ACC_INTERFACE) != 0;
     if (target != null && target.find(owner) != null) return target.isInterface(owner);
+    AppClasses sibling = sibling(owner);
+    if (sibling != null) return sibling.isInterface(owner);
     Boolean known = otherInterfaces.get(owner);
     if (known != null) return known;
     // Not computeIfAbsent: loading a class while holding the map's lock could deadlock with another thread.
     boolean is;
     try {
-      is = Class.forName(owner.replace('/', '.'), false, loader).isInterface();
+      ClassLoader from = resolver == null ? null : resolver.get();
+      is = Class.forName(owner.replace('/', '.'), false, from != null ? from : loader).isInterface();
     } catch (ClassNotFoundException | LinkageError ex) {
       is = false;
     }
@@ -655,7 +735,14 @@ final class AppClasses {
    */
   private dev.apksim.dex.Hierarchy.Shape shape(String cls, String name, String desc) {
     int[] at = find(cls);
-    if (at == null) return target != null ? target.shape(cls, name, desc) : null;
+    if (at == null) {
+      if (target != null) return target.shape(cls, name, desc);
+      if (resolver == null) return null;
+      // Code loaded at run time: another file of its path, or the app's own classes, which its loader's parents
+      // usually hold.
+      AppClasses sibling = sibling(cls);
+      return sibling != null ? sibling.shape(cls, name, desc) : installedShape(cls, name, desc);
+    }
     DexFile d = dexView(at[0]);
     return new dev.apksim.dex.Hierarchy.Shape(d.superclassOf(at[1]), d.interfacesOf(at[1]), d.declaresMethod(at[1], name, desc));
   }
@@ -1344,6 +1431,7 @@ final class AppClasses {
     Method add = path.getClass().getDeclaredMethod("addURL", URL.class);
     add.setAccessible(true);
     add.invoke(path, root);
+    INSTALLED.add(classes);
     return classes;
   }
 }
