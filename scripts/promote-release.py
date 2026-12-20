@@ -3,7 +3,8 @@
 
 A candidate is what release.yml built and checked for a commit on main, with the version 0.0.0-ci.SHA7: the Mac
 package (scripts/package-release.sh, checked as an installed copy) and an image per architecture (docker/Dockerfile,
-pushed as ghcr.io/aglose/apksim:candidate-ARCH). A release gives them its version, and nothing else changes:
+pushed as ghcr.io/aglose/apksim-candidate:ARCH, a package of their own: the newest push is what the released image's
+page on GitHub offers to pull). A release gives them its version, and nothing else changes:
 
   promote-release.py promote VERSION --image REPO --out DIR [--readme FILE]
       What a tag's run does: finds the candidate (as `candidate`), waits for the run that builds it to upload it,
@@ -24,7 +25,9 @@ pushed as ghcr.io/aglose/apksim:candidate-ARCH). A release gives them its versio
       push by digest only): the candidate's layers, then one layer that writes the version files the candidate's own
       last stamp wrote (work/release and app.aot.release, Dockerfile's last RUN) with VERSION, and the version label.
       Only manifests, the config and that layer are fetched or sent: the candidate's other layers stay in the
-      registry, so it takes seconds.
+      registry, so it takes seconds. TARGET may be REPO where the candidate is in REPO-candidate (as a release's
+      is): each layer it lacks is mounted from the candidate's (no bytes move), or, where the registry does not
+      mount, copied through a temporary file.
   promote-release.py index TARGET REF...
       Pushes TARGET (REPO:TAG, or REPO to push by digest only) as an index of the images REF... (REPO:TAG or
       REPO@sha256:...), as `docker buildx imagetools create` would.
@@ -35,8 +38,9 @@ pushed as ghcr.io/aglose/apksim:candidate-ARCH). A release gives them its versio
       REPO@sha256:... of the image (for an index, its entry for ARCH).
 
 Registry access: REGISTRY_USER and REGISTRY_TOKEN (a GitHub token for ghcr.io) when set, else anonymous (a public image
-reads without). --insecure speaks plain HTTP (a local registry in tests). GitHub's API (promote, candidate): the `gh`
-command, with GH_TOKEN in a workflow (actions: read).
+reads without); `image` into another repository asks for a token that may pull from the candidate's as well.
+--insecure speaks plain HTTP (a local registry in tests). GitHub's API (promote, candidate): the `gh` command, with
+GH_TOKEN in a workflow (actions: read).
 
 It refuses a candidate whose files name its version anywhere but the version files (that copy would then be stale), a
 tarball with entries outside its top folder or a link into it by name, and a test app whose SHA-256 is not the
@@ -46,6 +50,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -84,6 +89,10 @@ LAYER_TYPE = {OCI_MANIFEST: "application/vnd.oci.image.layer.v1.tar+gzip",
 # promote-check's arm64 one, loaded on an amd64 runner, did). The added layer is gzip whatever the others are.
 GZIP_LAYERS = tuple(LAYER_TYPE.values())
 TAR_LAYERS = ("application/vnd.oci.image.layer.v1.tar", "application/vnd.docker.image.rootfs.diff.tar")
+# Where main's candidates are: the released image's repository with this after its name (release.yml's `image` job).
+# A candidate from any other repository is refused.
+CANDIDATE_SUFFIX = "-candidate"
+UPLOAD_TIMEOUT = 900  # seconds for the registry to answer a copied layer's PATCH or PUT: over 1 GB to store
 
 
 def fail(msg):
@@ -220,6 +229,7 @@ class Registry:
         self.host, self.repo = host, repo
         self.base = f"{'http' if insecure else 'https'}://{host}"
         self.token = None
+        self.reads = []  # other repositories on this host the token is to read as well (mount_blob's sources)
         self.opener = urllib.request.build_opener(NoRedirect)
 
     def _auth(self, challenge):
@@ -227,9 +237,9 @@ class Registry:
         params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
         if not challenge.lower().startswith("bearer") or "realm" not in params:
             fail(f"{self.host} asks for {challenge!r}, which this does not speak")
-        q = {"service": params.get("service", self.host),
-             "scope": f"repository:{self.repo}:pull,push" if os.environ.get("REGISTRY_TOKEN") else
-             f"repository:{self.repo}:pull"}
+        q = [("service", params.get("service", self.host)),
+             ("scope", f"repository:{self.repo}:pull,push" if os.environ.get("REGISTRY_TOKEN") else
+              f"repository:{self.repo}:pull")] + [("scope", f"repository:{r}:pull") for r in self.reads]
         req = urllib.request.Request(params["realm"] + "?" + urllib.parse.urlencode(q))
         if os.environ.get("REGISTRY_TOKEN"):
             cred = f"{os.environ.get('REGISTRY_USER', 'token')}:{os.environ['REGISTRY_TOKEN']}"
@@ -238,14 +248,24 @@ class Registry:
             body = json.load(r)
         self.token = body.get("token") or body.get("access_token")
 
-    def request(self, method, path, data=None, headers=None, retry=True):
+    def request(self, method, path, data=None, headers=None, retry=True, stream=False, accept=(), retries=4,
+                timeout=120):
+        """(status, headers, body). data is bytes, or an open file (sent from its start, with a Content-Length in
+        headers). With stream, the body is the open response, for the caller to read and close. An error status in
+        accept is returned, not fatal. retries is how often a request the registry failed or never answered is sent
+        again: 0 for one that is not safe to send twice (an upload's PATCH appends)."""
         url = path if path.startswith("http") else f"{self.base}/v2/{self.repo}/{path}"
         for attempt in range(5):
+            if hasattr(data, "seek"):
+                data.seek(0)
             req = urllib.request.Request(url, data=data, method=method, headers=dict(headers or {}))
             if self.token and urllib.parse.urlsplit(url).netloc == self.host:
                 req.add_header("Authorization", f"Bearer {self.token}")
             try:
-                with self.opener.open(req, timeout=120) as r:
+                r = self.opener.open(req, timeout=timeout)
+                if stream:
+                    return r.status, {k.lower(): v for k, v in r.headers.items()}, r
+                with r:
                     return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
             except urllib.error.HTTPError as e:
                 if e.code == 401 and retry and attempt == 0 and e.headers.get("WWW-Authenticate"):
@@ -254,12 +274,14 @@ class Registry:
                 if e.code in (301, 302, 303, 307, 308) and method in ("GET", "HEAD"):
                     url = urllib.parse.urljoin(url, e.headers["Location"])
                     continue
-                if e.code in (429, 500, 502, 503, 504) and attempt < 4:
+                if e.code in (429, 500, 502, 503, 504) and attempt < retries:
                     time.sleep(2 * (attempt + 1))
                     continue
+                if e.code in accept:
+                    return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
                 fail(f"{method} {url}: HTTP {e.code} {e.read()[:300]!r}")
             except urllib.error.URLError as e:
-                if attempt < 4:
+                if attempt < retries:
                     time.sleep(2 * (attempt + 1))
                     continue
                 fail(f"{method} {url}: {e}")
@@ -312,6 +334,80 @@ class Registry:
                      headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(data))})
         return d
 
+    def mount_blob(self, d, size, src):
+        """Makes blob d (size bytes) of src, another repository on this host, this repository's too: mounted, which
+        moves no bytes, or copied through a temporary file where the registry opens an upload instead."""
+        if self.has_blob(d):
+            return "there"
+        q = urllib.parse.urlencode({"mount": d, "from": src.repo})
+        # 201: mounted. 202: not mounted (the registry does not mount), and an upload is open. An error (the token
+        # may not mount from src, say) is no reason to give up either: the copy opens an upload of its own.
+        status, h, _ = self.request("POST", f"blobs/uploads/?{q}", data=b"", headers={"Content-Length": "0"},
+                                    accept=(400, 401, 403, 404, 405))
+        if status == 201:
+            return "mounted"
+        uploads = f"{self.base}/v2/{self.repo}/blobs/uploads/"
+        loc = urllib.parse.urljoin(uploads, h["location"]) if status == 202 else None
+
+        def drop():
+            try:  # the upload it opened, which the registry would else keep for a while
+                self.request("DELETE", loc, retries=0, accept=range(400, 600))
+            except BaseException:
+                pass
+
+        try:
+            with tempfile.TemporaryFile() as f:
+                for attempt in range(3):  # a read that breaks off or ends early is started again; a wrong blob is not
+                    f.seek(0)
+                    f.truncate()
+                    sha, n = hashlib.sha256(), 0
+                    try:
+                        _, _, r = src.request("GET", f"blobs/{d}", stream=True)
+                        with r:
+                            for chunk in iter(lambda: r.read(1 << 20), b""):
+                                sha.update(chunk)
+                                f.write(chunk)
+                                n += len(chunk)
+                        if n < size:
+                            raise OSError(f"ended after {n} of {size} bytes")
+                        break
+                    except (OSError, http.client.HTTPException) as e:
+                        if attempt == 2:
+                            fail(f"blob {d} of {src.repo}: {e}")
+                        time.sleep(2 * (attempt + 1))
+                if (f"sha256:{sha.hexdigest()}", n) != (d, size):
+                    fail(f"blob {d} ({size} bytes) of {src.repo} came back as sha256:{sha.hexdigest()} ({n} bytes)")
+                # As `docker push` sends a layer: the bytes in one PATCH, then a PUT that names the digest. Neither
+                # is sent twice to one upload (a PATCH that arrived and was not answered would be there twice):
+                # an upload that fails is dropped and another one opened.
+                for attempt in range(3):
+                    try:
+                        if attempt and self.has_blob(d):
+                            break  # the PUT arrived, and its answer did not
+                        if loc is None:
+                            _, h, _ = self.request("POST", "blobs/uploads/", data=b"", headers={"Content-Length": "0"})
+                            loc = urllib.parse.urljoin(uploads, h["location"])
+                        _, h, _ = self.request("PATCH", loc, data=f, retries=0, timeout=UPLOAD_TIMEOUT, headers={
+                            "Content-Type": "application/octet-stream", "Content-Length": str(size)})
+                        loc = urllib.parse.urljoin(uploads, h["location"])
+                        sep = "&" if "?" in loc else "?"
+                        self.request("PUT", f"{loc}{sep}digest={urllib.parse.quote(d)}", data=b"", retries=0,
+                                     timeout=UPLOAD_TIMEOUT, headers={"Content-Length": "0"})
+                        loc = None
+                        break
+                    except (SystemExit, OSError, http.client.HTTPException):
+                        if loc:
+                            drop()
+                            loc = None
+                        if attempt == 2:
+                            raise
+                        time.sleep(2 * (attempt + 1))
+        except BaseException:
+            if loc:
+                drop()
+            raise
+        return "copied"
+
     def put_manifest(self, ref, mt, body):
         _, h, _ = self.request("PUT", f"manifests/{ref}", data=body, headers={"Content-Type": mt})
         if h.get("docker-content-digest", digest(body)) != digest(body):
@@ -349,8 +445,13 @@ def promote_image(candidate, version, target, platform, insecure=False, from_ver
     if not cand or not cand.startswith("sha256:"):
         fail(f"{candidate}: name the candidate by digest (REPO@sha256:...)")
     dst, tag = parse_ref(target, insecure)
-    if (dst.host, dst.repo) != (src.host, src.repo):
-        fail("the target must be in the candidate's repository (its layers are not copied)")
+    if dst.host != src.host:
+        fail("the target must be on the candidate's registry (its layers are mounted, not sent)")
+    across = dst.repo != src.repo
+    if across and src.repo != dst.repo + CANDIDATE_SUFFIX:
+        fail(f"the candidate must be in the target's repository or in {dst.repo}{CANDIDATE_SUFFIX}")
+    if across:
+        dst.reads.append(src.repo)
     if tag and tag.startswith("sha256:"):
         fail(f"{target}: the target is REPO:TAG, or REPO alone to push by digest")
     if not RELEASE_VERSION.match(version):
@@ -391,6 +492,8 @@ def promote_image(candidate, version, target, platform, insecure=False, from_ver
         "comment": "release.yml promote"})
     config_bytes = json.dumps(config, separators=(",", ":")).encode()
 
+    # In another repository the candidate's layers must be the target's too before its manifest names them.
+    moved = [dst.mount_blob(layer["digest"], layer["size"], src) for layer in manifest["layers"]] if across else []
     dst.put_blob(layer_gz)
     manifest = dict(manifest)
     manifest["config"] = dict(manifest["config"], digest=dst.put_blob(config_bytes), size=len(config_bytes))
@@ -399,7 +502,9 @@ def promote_image(candidate, version, target, platform, insecure=False, from_ver
     body = json.dumps(manifest, separators=(",", ":")).encode()
     pushed = dst.put_manifest(tag or digest(body), mt, body)
     print(f"{platform}: {src.repo}@{image_digest} ({old}) -> {dst.repo}{':' + tag if tag else ''}@{pushed} "
-          f"({version}, {time.time() - started:.1f} s)", flush=True)
+          f"({version}, {time.time() - started:.1f} s"
+          + ("; layers: " + ", ".join(f"{moved.count(how)} {how}" for how in ("mounted", "copied", "there")
+                                      if how in moved) if moved else "") + ")", flush=True)
     return f"{dst.host}/{dst.repo}@{pushed}"
 
 
