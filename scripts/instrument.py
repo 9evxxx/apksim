@@ -3,6 +3,7 @@
 
 Usage: instrument.py APP.apk TEST.apk [--isolate [--run-ignored] [--prewarm on|off|N]
                       [--group-size N [--group-seconds T] [--isolate-classes REGEX]... [--retry-isolated N]]] [-j N] [--shards N [--timings XML]... [--shard I]] [--xml FILE]
+                     [--workers N [--recycle-tests N] [--recycle-seconds T] | --replay-worker XML CLASS#METHOD]
                      [--record-deps FILE | --affected-by FILE (--changed PATH... | --diff REV) [--ignore GLOB]...]
                      [-e KEY VALUE]... [--apksim CMD] [--bundles DIR [--bundles-local PATH] [--shard-label NAME]] [--test-timeout SEC]
                      [--record failed|all --record-dir DIR [--record-local PATH] [--record-size WxH] [--record-fps N]
@@ -50,9 +51,10 @@ in a process of its own, up to N times, and the last attempt wins (a group's tes
 always get a process each: that is their first run, not a retry); the JUnit entry has `apksim.retried` (attempts) and
 `apksim.shared_failure` (the first failure's message), and a retry that passes removes the first attempt's bundle and movie. A
 test that fails in a process of its own is not retried. Each process's CPU seconds (user + system) are in the JUnit XML
-as `apksim.cpu_seconds`, a group's divided over its tests with `apksim.group_tests` (its size) beside it, a retried
+as `apksim.cpu_seconds`, a group's divided over its tests with `apksim.group_tests` (its size) beside it, a worker's
+by unit (docs/workers.md), a retried
 test's attempts added up, and its peak resident memory as `apksim.peak_rss_mb` (a group's is its process's; the largest
-attempt's). Neither is there with an `--apksim "docker ..."`: they would be the client's, not the container's. A group's process that dies, hangs or
+attempt's; of --workers' tests only those that had a process to themselves). Neither is there with an `--apksim "docker ..."`: they would be the client's, not the container's. A group's process that dies, hangs or
 fails at exit after its tests all reported gets a failed "(run)" entry, and a class-level failure beside them (@AfterClass)
 a Class#null entry; neither is retried. A grouped test's time in the XML is the test's own; a test alone in its process
 has the whole process's (start-up and exit included), so take --timings from a run of the same mode. Each test's line on stderr, and its JUnit entry (properties `apksim.startup_seconds`: spawn, or a
@@ -62,6 +64,15 @@ With --shards N the suite is split over N processes running at once, each given 
 `-e numShards N -e shardIndex I` (a test's shard comes from its name's hash) and each recovering from a crash as one
 process does; their results make one report. A shard's tests share its process (statics carry over within it), so a
 suite that passes in one process passes sharded unless its tests depend on running after one another.
+With --workers N, N processes stay up and each takes the next unit, a class or a slice of one, when it has finished one,
+until none is left, so no process is out of work long before the others (docs/workers.md, scripts/workers.py). What a worker
+shares is what a shard shares. --timings starts the longest units first and cuts classes by measured time; --group-size and
+--group-seconds set the cut; --isolate-classes and --retry-isolated are as for groups; --shards N --shard I gives this machine its
+share. --recycle-tests N or --recycle-seconds T ends a process after that many tests or seconds, and one booted ahead
+(--prewarm) takes over. A process that dies or hangs fails the test it was running; the tests it had not started go back in the
+queue. A class that cannot run (initializationError) fails, as in one process. Each JUnit entry says where
+the test ran (apksim.worker, worker_process, worker_unit, worker_position), and
+--replay-worker XML CLASS#METHOD runs that test again after the tests its worker ran before it, in one process.
 --grant-permissions: every test starts with the runtime permissions the app's manifest asks for granted, as after the
 `adb install -g` Android Gradle's connected tests do (apksim's --permissions grant); without it they start denied.
 --test-timeout SEC (default 900, 0 for none): a process that goes SEC seconds without a test starting or ending (a
@@ -126,6 +137,7 @@ import time
 import accounting
 import affected
 import coverage
+import workers
 from xml.sax.saxutils import escape, quoteattr
 
 ROOT = os.path.dirname(os.path.abspath(sys.argv[0])) + "/.."
@@ -138,7 +150,7 @@ RECORDED = []  # --record-deps: each process's dependency lines, taken out of it
 
 MARKS = {}  # --exit-marks: (class, method) -> what apksim reported of its exit
 PHASES = {}  # --isolate: (class, method) -> (start-up, test, exit) seconds of its process, for the report
-CPU = {}  # --isolate: (class, method) -> [(a process's CPU cell, how many tests shared that process)], one per attempt
+CPU = {}  # --isolate, --workers: (class, method) -> [([CPU seconds, peak MB] or Nones, how many tests share them)]: parts to add up
 GROUPED = {}  # --isolate --group-size: (class, method) -> how many tests ran in its process
 RETRIED = {}  # --retry-isolated: (class, method) -> (attempts, the first failure's message)
 POOLED = set()  # --isolate: (class, method) of the tests a pre-warmed process (--prewarm) ran
@@ -201,7 +213,7 @@ def spawn(app, test, extra_args, apksim_opts, pooled=False):
     its stderr read as it comes. A namespace: .p (the Popen), .kill() (its group, and its container), .err (stderr's
     chunks so far), .reader (that thread), .after_exit(timed_out) (the container's and cidfile's cleanup once it has
     ended), .ready (an Event: a pooled process has booted, or its stderr ended). [pooled]: a process of the --prewarm
-    pool, started with `--pooled` (and `docker run -i`): it boots, then reads its test's -e pairs on stdin (hand_over)."""
+    pool, started with `--pooled` (and `docker run -i`): it boots, then reads its test's -e pairs on stdin (hand_over); "--test-worker" for a process of --workers instead."""
     launcher, user_cidfile = list(LAUNCHER), None
     # A container outlives its client (SIGKILL is not passed on): each process gets a cidfile of its own, so that a
     # kill can end its container. Docker refuses to run with a cidfile that exists, so a --cidfile in --apksim would
@@ -228,7 +240,7 @@ def spawn(app, test, extra_args, apksim_opts, pooled=False):
         cmd += ["-e", k, v]
     if REAP_EARLY or EXIT_MARKS:  # the process reports its exit status ahead of its teardown, and what the teardown cost
         apksim_opts = ["--jvm", "-Dapksim.exitMarks=true"] + list(apksim_opts)
-    cmd += list(apksim_opts) + (["--pooled"] if pooled else []) + [app]
+    cmd += list(apksim_opts) + ([pooled if isinstance(pooled, str) else "--pooled"] if pooled else []) + [app]
     # Reentrant: the signal handler runs on the main thread, and its stop() kills this process while the main thread
     # may be in kill_lock itself (the cleanup below). Other locks the handler takes: LIVE_LOCK, also reentrant.
     cid, kill_lock = [], threading.RLock()
@@ -1223,16 +1235,16 @@ IGNORED = set()  # --isolate: (class, method) the listing reported @Ignore'd, wh
 
 
 def listing_args(a):
-    """The -e arguments a listing runs with. Under --isolate (without --run-ignored) apksim is also asked to report
+    """The -e arguments a listing runs with. Under --isolate or --workers (without --run-ignored) apksim is also asked to report
     @Ignore'd tests as ignored (`-e apksimListIgnored true`), so that they need no process; a runtime that does not know
     the argument lists them as passed, and they run as before."""
-    extra = [("apksimListIgnored", "true")] if a.isolate and not a.run_ignored else []
+    extra = [("apksimListIgnored", "true")] if (a.isolate or a.workers) and not a.run_ignored else []
     return a.e + [("log", "true")] + extra
 
 
 def note_ignored(a, listed):
-    """Remembers the tests a --isolate listing reported ignored (see listing_args)."""
-    if a.isolate and not a.run_ignored:
+    """Remembers the tests an --isolate or --workers listing reported ignored (see listing_args)."""
+    if (a.isolate or a.workers) and not a.run_ignored:
         IGNORED.update((c, m) for c, m, s, _ in listed if s == "ignored")
 
 
@@ -1398,6 +1410,8 @@ def what_bounded(a, timings):
     pairs, for the XML, or None when no test ran. It only observes: an error in it is reported, and the run's result stands."""
     if a.isolate:
         slots, flag = a.j, "-j"
+    elif a.workers:
+        slots, flag = a.workers, "--replay-worker" if a.replay_worker else "--workers"
     else:
         slots = a.shards if a.shard is None else 1
         flag = "--shard" if a.shard is not None else "--shards" if a.shards > 1 else None
@@ -1405,7 +1419,7 @@ def what_bounded(a, timings):
         warn(f"instrument.py: could not say what bounded the run ({ACCOUNT.error})")
         return None
     try:
-        account = ACCOUNT.report(slots, flag, timings)
+        account = ACCOUNT.report(slots, flag, timings, units=workers.HANDED[0] if a.workers else None)
         if account:
             figures = list(accounting.properties(account))  # (here, so that an error in it cannot cut the XML short)
             print("\n".join(accounting.lines(account)), file=sys.stderr)
@@ -1431,7 +1445,8 @@ def main():
                    help="--isolate: give @Ignore'd tests a process each, as the Orchestrator does (by default they "
                    "are reported ignored without one)")
     p.add_argument("--keep-class-errors", action="store_true",
-                   help="keep listed initializationError entries in --isolate's and --shards' suites (the orchestrator drops them)")
+                   help="keep listed initializationError entries in --isolate's and --shards' suites (the orchestrator drops "
+                   "them; --workers always keeps them)")
     p.add_argument("-j", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 3)))
     p.add_argument("--shards", type=int, default=1)
     p.add_argument("--xml")
@@ -1474,9 +1489,11 @@ def main():
     p.add_argument("--test-timeout", type=float, default=TEST_TIMEOUT, metavar="SEC")
     p.add_argument("--prewarm", default="on", metavar="on|off|N",
                    help="--isolate: keep test processes booted ahead (2 x -j of them with on, the default, else N), each "
-                        "booting what no test decides and then taking one test (docs/test-pool.md)")
-    p.add_argument("--group-size", type=int, default=1, metavar="N",
-                   help="--isolate: a process runs up to N tests of one class, then exits (default 1: a process per test)")
+                        "booting what no test decides and then taking one test (docs/test-pool.md). --workers: processes booted "
+                        "ahead for recycling and --isolate-classes (on: as many as workers)")
+    p.add_argument("--group-size", type=int, metavar="N",  # (None becomes 1 in workers.check)
+                   help="--isolate: a process runs up to N tests of one class, then exits (default 1: a process per test); "
+                        "--workers: a unit's largest size")
     p.add_argument("--group-seconds", type=float, default=0, metavar="T",
                    help="--group-size with --timings: a group also ends before its tests' measured times pass T s")
     p.add_argument("--isolate-classes", action="append", default=[], metavar="REGEX",
@@ -1484,16 +1501,23 @@ def main():
     p.add_argument("--retry-isolated", type=int, default=0, metavar="N",
                    help="--group-size: a test that failed in a shared process runs again in one of its own, up to N "
                         "times; the last attempt wins and the JUnit XML marks it")
+    p.add_argument("--workers", type=int, metavar="N",
+                   help="N processes that stay up and take the next class, or slice of one, when they finish one")
+    p.add_argument("--recycle-tests", type=int, default=0, metavar="N", help="--workers: a process ends after N tests")
+    p.add_argument("--recycle-seconds", type=float, default=0, metavar="T", help="--workers: a process ends after T s")
+    p.add_argument("--replay-worker", nargs=2, metavar=("XML", "CLASS#METHOD"),
+                   help="run a test of an earlier --workers run (its --xml) after the tests its worker ran before it")
     a = p.parse_args(argv)
+    workers.check(p, a, argv)
     if a.grant_permissions:
         if "--permissions" in passthrough:
             p.error("--grant-permissions is --permissions grant: give one of them")
         passthrough = ["--permissions", "grant"] + passthrough
     if a.group_size < 1:
         p.error("--group-size N: at least 1 (a process per test)")
-    if not a.isolate and (a.group_size > 1 or a.group_seconds or a.isolate_classes or a.retry_isolated):
-        p.error("--group-size, --group-seconds, --isolate-classes and --retry-isolated need --isolate")
-    if a.group_size < 2 and (a.group_seconds or a.isolate_classes or a.retry_isolated):
+    if not a.isolate and not a.workers and (a.group_size > 1 or a.group_seconds or a.isolate_classes or a.retry_isolated):
+        p.error("--group-size, --group-seconds, --isolate-classes and --retry-isolated need --isolate or --workers")
+    if a.group_size < 2 and not a.workers and (a.group_seconds or a.isolate_classes or a.retry_isolated):
         p.error("--group-seconds, --isolate-classes and --retry-isolated need --group-size N, N > 1")
     if a.group_seconds < 0 or a.retry_isolated < 0:
         p.error("--group-seconds T and --retry-isolated N: not negative")
@@ -1591,7 +1615,9 @@ def main():
             print(f"{len(selected)} of {len(listing)} tests affected by {len(changed)} changed files"
                   + (f" ({unknown} of them new or not recorded)" if unknown else ""), file=sys.stderr)
     timings = affected.read_timings(a.timings)
-    if a.shards > 1 and not a.isolate and (timings or selected is not None):
+    if a.workers:
+        results = workers.run(sys.modules[__name__], p, a, passthrough, selected, timings)
+    elif a.shards > 1 and not a.isolate and (timings or selected is not None):
         # Shards by measured time (or, without timings, by count), each named with -e class.
         if any(k in ("numShards", "shardIndex") for k, _ in a.e):
             p.error("--shards sets which tests each shard runs itself")
@@ -1809,6 +1835,8 @@ def main():
     if a.bundles:
         write_index(a.bundles_local or a.bundles, results, bundles, redact)
         print(f"{len(bundles)} failure bundles: {os.path.join(a.bundles_local or a.bundles, 'index.html')}", file=sys.stderr)
+    if a.workers:
+        workers.notes(results, bundles, a.xml)
     recordings = collect_recordings(a.record_local or a.record_dir, results) if a.record else {}
     if a.record:
         print(f"{len(recordings)} recordings in {a.record_local or a.record_dir}", file=sys.stderr)
@@ -1838,7 +1866,8 @@ def main():
                 peaks = [cell[1] for cell, _ in CPU.get((c, m), ()) if cell[1] is not None]
                 group = GROUPED.get((c, m))
                 tried = RETRIED.get((c, m))
-                if rel or mrel or ph or pooled or shares or group or tried:
+                placed = workers.properties((c, m))
+                if placed or rel or mrel or ph or pooled or shares or group or tried:
                     f.write("<properties>"
                             + ('<property name="apksim.pooled" value="true"/>' if pooled else "")
                             + (f'<property name="apksim.cpu_seconds" value="{sum(shares):.3f}"/>' if shares else "")
@@ -1846,6 +1875,7 @@ def main():
                             + (f'<property name="apksim.group_tests" value="{group}"/>' if group else "")
                             + (f'<property name="apksim.retried" value="{tried[0]}"/>'
                                f'<property name="apksim.shared_failure" value={quoteattr(tried[1])}/>' if tried else "")
+                            + placed
                             + (f'<property name="apksim.startup_seconds" value="{ph[0]:.3f}"/>'
                                f'<property name="apksim.exit_seconds" value="{ph[2]:.3f}"/>' if ph else "")
                             + (f'<property name="apksim.bundle" value={quoteattr(rel)}/>' if rel else "")
