@@ -534,6 +534,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Python tools; skipped jobs count as passed for the required checks, which a workflow path filter would leave pending).
   Concurrency cancels superseded runs on both pull requests and pushes to `main` (scoped by `event_name` so a push never cancels a manual `workflow_dispatch` run).
   `.github/workflows/retry-hosted-runner.yml`: on `workflow_run` completion of `ci` or `release` pushes to `main`, if `main` has not moved on, `run_attempt < 3`, and every non-success/non-skipped non-gate job was cancelled with `"not acquired by Runner of type hosted"`, reruns the failed jobs (`gh run rerun --failed`); never reruns real test/build failures.
+  `.github/workflows/ci-badge.yml`: mirrors the latest non-cancelled `ci` result on `main` for `README.md`'s status badge. Because `ci.yml` cancels superseded `push` runs on `main` and GitHub's `badge.svg` renders `cancelled` as red `failing` (while ignoring `skipped` runs), `ci-badge.yml` skips cancelled `ci` completions and reflects only real passes/failures; manual `workflow_dispatch` refreshes from the latest non-cancelled completed `main` `ci` run.
   `mac-native` (a `macos-15` runner, always GitHub's; after `build`, for its APKs; on pull requests only when `native/`,
   the loader's Java, the fixture libraries or their tests change, always on `main`; not required): `setup.sh --no-train`
   with no SDK in sight, as release.yml's `package` job builds, then `native-loader-check.sh`. Its first runs here found

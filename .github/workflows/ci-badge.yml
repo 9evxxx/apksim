@@ -1,0 +1,67 @@
+# Mirrors the latest non-cancelled `ci` result on `main` for the README status badge.
+# `ci.yml` cancels superseded runs on `push` to `main` so back-to-back merges do not pile up hosted macOS runners,
+# and GitHub's workflow badge renders `cancelled` as red `failing` — leaving the badge red for hours during active
+# merges even when nothing failed. GitHub's badge ignores `skipped` runs, so skipping cancelled `ci` completions
+# keeps the badge green until a real failure occurs (and flips it back to green on the next passing run).
+name: ci-status
+on:
+  workflow_run:
+    workflows: [ci]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  status:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Reflect latest non-cancelled main CI result
+        run: |
+          python3 - <<'EOF'
+          import json, os, subprocess, sys
+
+          if os.environ["EVENT_NAME"] == "workflow_run":
+              conclusion = os.environ["CONCLUSION"]
+              sha = os.environ["HEAD_SHA"][:7]
+              print(f"main ci run {os.environ['RUN_ID']} ({sha}): {conclusion} ({os.environ['RUN_URL']})")
+              sys.exit(0 if conclusion == "success" else 1)
+
+          repo = os.environ["REPO"]
+          out = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=50"],
+              text=True,
+          )
+          for r in json.loads(out).get("workflow_runs", []):
+              if r.get("event") not in ("push", "workflow_dispatch"):
+                  continue
+              c = r.get("conclusion")
+              if c in (None, "cancelled", "skipped"):
+                  continue
+              print(f"Latest non-cancelled main ci run: {r['id']} ({r['head_sha'][:7]}) -> {c} ({r['html_url']})")
+              sys.exit(0 if c == "success" else 1)
+
+          print("No completed non-cancelled main ci run found in last 50 runs")
+          sys.exit(1)
+          EOF
