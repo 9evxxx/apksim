@@ -49,7 +49,7 @@ import org.robolectric.util.ReflectionHelpers;
 
 /** The Android "main thread": launches the APK's start activity (launcher or --activity) and pumps looper, input and frames. */
 @RunWith(SimRunner.class)
-@Config(sdk = 36) // Fixed, whatever the APK targets: it is the framework this runtime ships.
+@Config(sdk = 37) // Fixed, whatever the APK targets: it is the framework this runtime ships.
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -1008,12 +1008,38 @@ public class Host {
         wait = next == 0 ? 1_000_000_000L / 120  // a drag's next move, with no frame asked for yet
             : Math.min(1_000_000_000L / 120, (vsyncMs - nowMs) * 1_000_000 - (System.nanoTime() - clockSynced));
       } else {
-        long nextLine = lineAfter(nowMs, 120) + 1;
-        wait = (nextLine - nowMs) * 1_000_000 - (System.nanoTime() - clockSynced);
+        long nextLine = lineAfter(nowMs, 120);
+        // Pace real-time wakes on the exact 120 Hz nanosecond grid (k * 1e9 / 120) while the looper clock steps
+        // whole ms (8, 8, 9 ms): eliminates the 0.67 ms 9 ms quantization spike so every frame lands 8.33 ms apart.
+        long k = (nextLine * 120 + 999) / 1000;
+        long subMsNanos = (k * 1_000_000_000L / 120) - nextLine * 1_000_000L;
+        wait = (nextLine - nowMs) * 1_000_000L + subMsNanos + 50_000L - (System.nanoTime() - clockSynced);
       }
     }
     if (!wanted && quiet && idleWait(clockSynced)) return;
-    if (wait > 50_000L && wakeCount.get() == turnWakes && Control.QUEUE.isEmpty()) LockSupport.parkNanos(wait);
+    if (wait > 50_000L && wakeCount.get() == turnWakes && Control.QUEUE.isEmpty()) {
+      if (wanted && hz >= 120) parkPrecisely(System.nanoTime() + wait);
+      else LockSupport.parkNanos(wait);
+    }
+  }
+
+  /**
+   * Parks until {@code deadline} while animating at 120 Hz without macOS's ~0.5-1.5 ms timer coalescing overshoot:
+   * sleeps most of the interval in the kernel (0 CPU) and finishes the last ~0.25 ms with a short spin-wait so
+   * consecutive frames stay on the 120 Hz grid / display vsync. Exits immediately on input or control commands.
+   */
+  private void parkPrecisely(long deadline) {
+    while (wakeCount.get() == turnWakes && Control.QUEUE.isEmpty()) {
+      long rem = deadline - System.nanoTime();
+      if (rem <= 0) return;
+      if (rem > 1_200_000L) {
+        LockSupport.parkNanos(rem - 900_000L);
+      } else if (rem > 300_000L) {
+        LockSupport.parkNanos(rem - 200_000L);
+      } else {
+        Thread.onSpinWait();
+      }
+    }
   }
 
   private final Memory memory = new Memory();
@@ -1616,7 +1642,7 @@ public class Host {
   }
 
   /**
-   * Robolectric's ViewConfiguration uses older fixed slops (16 dp touch slop where Android 16 has 8 dp), so a drag
+   * Robolectric's ViewConfiguration uses older fixed slops (16 dp touch slop where Android 17 has 8 dp), so a drag
    * scrolled 16 px less than the same drag on a device. Use the framework's own values. Instances are cached per
    * density, so fixing the one for this display covers every context. Test runs (SimRunner) do the same.
    */

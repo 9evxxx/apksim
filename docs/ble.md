@@ -96,7 +96,7 @@ empty ones and answers the two binders the real classes talk to, as the Bluetoot
 - `isOffloadedFilteringSupported` and `isOffloadedScanBatchingSupported` are true, as on a phone's controller, so every
   `ScanSettings` callback type and batching are allowed (Robolectric's adapter had no service to ask: false).
 
-So everything the framework does on the app's side is AOSP's, unchanged (Android 16, the android-all jar
+So everything the framework does on the app's side is AOSP's, unchanged (Android 17, the android-all jar
 Robolectric runs): `BleScanCallbackWrapper` registering the scanner and waiting for the answer, posting results to the
 main looper, `SCAN_FAILED_ALREADY_STARTED` for a callback scanning twice, the checks of settings against filters
 (FIRST_MATCH/MATCH_LOST need a non-empty filter); `BluetoothGatt`'s busy flag (one outstanding request:
@@ -107,9 +107,9 @@ handle lookup, and the API 33 callbacks (`onCharacteristicChanged(gatt, c, value
 
 ### Where each behaviour comes from
 
-The Android SDK's sources (`android-33`, `android-36`) hold the framework's side, which runs as it is. The system
+The Android SDK's sources (`android-33`, `android-36`, `android-37`) hold the framework's side, which runs as it is. The system
 side (`packages/modules/Bluetooth/android/app`: `GattService`, `ScanController`, `AppScanStats`, `Utils`) is not in
-the SDK; what apksim does there follows that code as of Android 14-16, and the rest is apksim's choice:
+the SDK; what apksim does there follows that code as of Android 14-17, and the rest is apksim's choice:
 
 | Behaviour | Source |
 |---|---|

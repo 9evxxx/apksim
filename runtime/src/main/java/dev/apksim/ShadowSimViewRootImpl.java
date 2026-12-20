@@ -53,10 +53,10 @@ public class ShadowSimViewRootImpl extends ShadowViewRootImpl {
    * ({@link Host#syncWindowPositions}) left its nodes at the top left. Insets are worked out from the frame as
    * Robolectric gave it, as before.
    */
-  @Implementation(minSdk = 36)
-  protected void setFrame(Rect frame, boolean withinRelayout) {
+  @Implementation(minSdk = 37)
+  protected void setFrame(Rect frame) {
     org.robolectric.shadow.api.Shadow.directlyOn(realObject, ViewRootImpl.class, "setFrame",
-        ClassParameter.from(Rect.class, frame), ClassParameter.from(boolean.class, withinRelayout));
+        ClassParameter.from(Rect.class, frame));
     View view = realObject.getView();
     if (view == null || TestActivities.testRun()) return;
     // Measured already: a relayout comes after the traversal's measure, before its layout.
@@ -64,6 +64,19 @@ public class ShadowSimViewRootImpl extends ShadowViewRootImpl {
     if (at == null) return;
     Rect winFrame = ReflectionHelpers.getField(realObject, "mWinFrame");
     winFrame.offsetTo(at[0], at[1]);
+  }
+
+  /**
+   * Whether the window can be drawn into: only with a valid surface, which is what Android 16 asked. Android 17 asks
+   * mRenderTargetIsValid instead and sets it after every relayout, but a window here has no surface (real draw
+   * traversals are off, scripts/relocate-libs.java): its renderer was then enabled again in every draw, which asked
+   * for another traversal, without end.
+   */
+  @Implementation(minSdk = 37)
+  protected void updateRenderTargetIfNeeded() {
+    org.robolectric.shadow.api.Shadow.directlyOn(realObject, ViewRootImpl.class, "updateRenderTargetIfNeeded");
+    android.view.Surface surface = ReflectionHelpers.getField(realObject, "mSurface");
+    if (!surface.isValid()) ReflectionHelpers.setField(realObject, "mRenderTargetIsValid", false);
   }
 
   /**

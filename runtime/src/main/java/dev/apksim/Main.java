@@ -30,7 +30,7 @@ public final class Main {
       launch(args);
     } catch (Throwable t) {
       // A launch that fails with an exception ends here, at once, with the JVM's own report and status. Leaving main
-      // would not end it from a standby: its warm-up left Robolectric's non-daemon sandbox thread ("SDK 36 Main
+      // would not end it from a standby: its warm-up left Robolectric's non-daemon sandbox thread ("SDK 37 Main
       // Thread"), so the JVM, and the launcher's client waiting for its exit code, stayed up for good (a read-only
       // cache folder, traced 2026-12-16).
       try {
@@ -374,10 +374,11 @@ public final class Main {
     String deps = System.getProperty("robolectric.dependency.dir");
     if (deps != null) {
       try (var stream = java.nio.file.Files.newDirectoryStream(Path.of(deps), "android-all-instrumented-*.jar")) {
+        Path newest = null;
         for (Path jar : stream) {
-          org.robolectric.res.android.CppApkAssets.preload(jar, true);
-          break;
+          if (newest == null || compareJarVersions(jar, newest) > 0) newest = jar;
         }
+        if (newest != null) org.robolectric.res.android.CppApkAssets.preload(newest, true);
       } catch (Throwable ignored) {
         // Loaded on demand otherwise.
       }
@@ -417,5 +418,25 @@ public final class Main {
     }, "apksim-init-meta");
     meta.setDaemon(true);
     meta.start();
+  }
+
+  private static int compareJarVersions(Path a, Path b) {
+    String sa = a.getFileName().toString(), sb = b.getFileName().toString();
+    int i = 0, j = 0;
+    while (i < sa.length() && j < sb.length()) {
+      char ca = sa.charAt(i), cb = sb.charAt(j);
+      if (Character.isDigit(ca) && Character.isDigit(cb)) {
+        int i0 = i, j0 = j;
+        while (i < sa.length() && Character.isDigit(sa.charAt(i))) i++;
+        while (j < sb.length() && Character.isDigit(sb.charAt(j))) j++;
+        int c = Long.compare(Long.parseLong(sa.substring(i0, i)), Long.parseLong(sb.substring(j0, j)));
+        if (c != 0) return c;
+      } else {
+        if (ca != cb) return Character.compare(ca, cb);
+        i++;
+        j++;
+      }
+    }
+    return Integer.compare(sa.length(), sb.length());
   }
 }

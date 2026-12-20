@@ -13,7 +13,6 @@ import org.robolectric.annotation.Implements;
 import org.robolectric.annotation.RealObject;
 import org.robolectric.shadows.ApksimClock;
 import org.robolectric.shadows.ShadowChoreographer;
-import org.robolectric.shadows.ShadowDisplayEventReceiver;
 import org.robolectric.shadows.ShadowPausedSystemClock;
 import org.robolectric.shadows.ShadowSystemClock;
 import org.robolectric.util.reflector.Direct;
@@ -62,8 +61,8 @@ final class RealTimeClock {
   private static boolean listening;
   /** Set on the main thread while it moves the clock itself, so that move neither recurses nor waits. */
   private static boolean catchingUp;
-  /** Main thread only: whether a vsync message is queued, and the handler that queues it (new each test). */
-  private static boolean vsyncPosted;
+  /** Main thread only: the vsync time (ms) last queued by vsyncWanted (-1 if none), and its handler (new each test). */
+  private static long vsyncPostedAt = -1;
   private static Handler handler;
 
   static boolean requested() {
@@ -79,7 +78,7 @@ final class RealTimeClock {
     }
     main = Looper.getMainLooper().getThread();
     handler = new Handler(Looper.getMainLooper());
-    vsyncPosted = false;
+    vsyncPostedAt = -1;
     fastForward = 0;  // balanced by its users; a test never inherits one left up
     barrierSince = -1;
     barrierSeen = -1;
@@ -220,8 +219,7 @@ final class RealTimeClock {
       return;
     }
     try {
-      if (spinMargin() > 0) waitUntil(System.nanoTime() + ahead);
-      else TimeUnit.NANOSECONDS.sleep(ahead);
+      waitUntil(System.nanoTime() + ahead);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();  // a test's timeout: let it reach the test
     }
@@ -232,14 +230,18 @@ final class RealTimeClock {
    * when real time does, and Robolectric's paused Choreographer then delivers the frame.
    */
   static void vsyncWanted() {
-    if (!on || vsyncPosted || Thread.currentThread() != main) return;
-    long atMs = (ShadowChoreographer.getNextVsyncTimeNanos() + 999_999L) / 1_000_000L;
+    if (!on || Thread.currentThread() != main) return;
+    long nextNanos = ShadowChoreographer.getNextVsyncTimeNanos();
+    if (nextNanos <= 0) return;
+    long atMs = (nextNanos + 999_999L) / 1_000_000L;
+    if (vsyncPostedAt == atMs) return;
+    vsyncPostedAt = atMs;
     Message m = Message.obtain(handler, () -> {
-      vsyncPosted = false;
+      if (vsyncPostedAt == atMs) vsyncPostedAt = -1;
       catchUp();
     });
     m.setAsynchronous(true);
-    vsyncPosted = handler.sendMessageAtTime(m, atMs);
+    if (!handler.sendMessageAtTime(m, atMs)) vsyncPostedAt = -1;
   }
 
   /** Whether a queued message is this clock's vsync message (a frame that was asked for). Main thread. */
@@ -249,10 +251,10 @@ final class RealTimeClock {
 
   /** DisplayEventReceiver with a vsync message for each frame asked for; registered only with the switch on. */
   @Implements(DisplayEventReceiver.class)
-  public static class ShadowRealTimeDisplayEventReceiver extends ShadowDisplayEventReceiver {
+  public static class ShadowRealTimeDisplayEventReceiver extends ShadowSimDisplayEventReceiver {
     @Implementation
     protected static void nativeScheduleVsync(long receiverPtr) {
-      ShadowDisplayEventReceiver.nativeScheduleVsync(receiverPtr);
+      ShadowSimDisplayEventReceiver.nativeScheduleVsync(receiverPtr);
       vsyncWanted();
     }
   }
@@ -339,15 +341,15 @@ final class RealTimeClock {
       return;
     }
     if (frameAt < 0) return;
-    long waitMs = frameAt - ApksimClock.uptimeNanos() / 1_000_000L;
+    long uptimeNanos = ApksimClock.uptimeNanos();
+    long waitMs = (frameAt * 1_000_000L - uptimeNanos + 999_999L) / 1_000_000L;
     if (waitMs <= 0 || waitMs > BARRIER_WAIT_MS) return;
     if (skipping()) {  // the engine's fast-forward: the frame comes now (advanced() takes the time as passed)
       ShadowSystemClock.advanceBy(Duration.ofMillis(waitMs));
       return;
     }
     try {
-      if (spinMargin() > 0) waitUntil(System.nanoTime() + waitMs * 1_000_000L);
-      else Thread.sleep(waitMs);
+      waitUntil(realBaseNanos + (uptimeNanos - simBaseNanos) + waitMs * 1_000_000L);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       return;

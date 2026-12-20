@@ -124,7 +124,7 @@ def declared(manifest):
         if tag == "manifest" and pkg is None:
             own = pkg = str(a.get("package") or "")
             cap = a.get("sharedUserMaxSdkVersion")
-            shared = bool(a.get("sharedUserId")) and (not isinstance(cap, int) or cap >= 36)
+            shared = bool(a.get("sharedUserId")) and (not isinstance(cap, int) or cap >= 37)
         elif tag == "application" and a.get("process"):
             own = full(text(a["process"]))
         elif tag in ("activity", "service", "receiver", "provider") and a.get("enabled") is not False:
@@ -262,8 +262,8 @@ def scan(path, abi=ABI):
         if ignored:
             add(1, "manifest", f"apksim ignores what the manifest declares: {ignored}.")
         minimum = info["minSdk"]
-        if isinstance(minimum, int) and minimum > 36:
-            add(2, "sdk", f"Requires API {minimum}. apksim runs API 36.")
+        if isinstance(minimum, int) and minimum > 37:
+            add(2, "sdk", f"Requires API {minimum}. apksim runs API 37.")
         surfaces, defaults = set(), set()
         stubs = framework_stubs()
         dex = [e for e in files if re.fullmatch(r"classes[0-9]*\.dex", e.filename)]

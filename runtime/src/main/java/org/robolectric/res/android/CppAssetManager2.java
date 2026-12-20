@@ -1,7 +1,9 @@
-// apksim's copy of Robolectric 4.17's CppAssetManager2, ahead of it on the class path. Two changes. GetResource and
+// apksim's copy of Robolectric 4.18.1's CppAssetManager2, ahead of it on the class path. Three changes. GetResource and
 // GetBag(int, List) tell dev.apksim.ResourceHits which resource ids were resolved (-Dapksim.deps=true; one static read
-// otherwise), for the `deps resources` control command (docs/crawl-deps-spike.md). And Theme.SetTo and
-// Theme.ApplyStyle allocate only what they copy (marked "apksim:" there). Everything else is Robolectric's file.
+// otherwise), for the `deps resources` control command (docs/crawl-deps-spike.md). SetConfiguration rebuilds
+// package groups if the filtered system table was widened for another locale (CppApkAssets), and Theme.SetTo clears
+// absent types. And Theme.setTo between AssetManagers copies what AOSP's does (setToAcrossAssetManagers). Everything
+// else is Robolectric's file.
 package org.robolectric.res.android;
 
 import static org.robolectric.res.android.ApkAssetsCookie.K_INVALID_COOKIE;
@@ -19,6 +21,7 @@ import static org.robolectric.res.android.Util.dtohl;
 import static org.robolectric.res.android.Util.dtohs;
 import static org.robolectric.res.android.Util.isTruthy;
 
+import apksim.relocated.com.google.common.annotations.VisibleForTesting;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,6 +32,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import org.robolectric.res.Fs;
 import org.robolectric.res.android.AssetDir.FileInfo;
 import org.robolectric.res.android.CppApkAssets.ForEachFileCallback;
@@ -75,6 +80,14 @@ public class CppAssetManager2 {
   // enum : ApkAssetsCookie {
   // };
 
+  /** Shares concrete immutable values and preserves the copy contract of extensible subtypes. */
+  private static Res_value copyResourceValue(Res_value value) {
+    if (value.getClass() == Res_value.class) {
+      return value;
+    }
+    return value.copy();
+  }
+
   // Holds a bag that has been merged with its parent, if one exists.
   public static class ResolvedBag {
     // A single key-value entry in a bag.
@@ -82,7 +95,7 @@ public class CppAssetManager2 {
       // The key, as described in ResTable_map.name.
       public int key;
 
-      public Res_value value = new Res_value();
+      public Res_value value;
 
       // The resource ID of the origin style associated with the given entry
       public int style;
@@ -93,10 +106,18 @@ public class CppAssetManager2 {
       ResStringPool key_pool;
       ResStringPool type_pool;
 
+      public Entry() {
+        this(new Res_value());
+      }
+
+      private Entry(Res_value value) {
+        this.value = value;
+      }
+
+      /** A bag copy can replace its value without modifying the source entry. */
       public ResolvedBag.Entry copy() {
-        Entry entry = new Entry();
+        Entry entry = new Entry(copyResourceValue(value));
         entry.key = key;
-        entry.value = value.copy();
         entry.cookie = cookie == null ? null : ApkAssetsCookie.forInt(cookie.intValue());
         entry.key_pool = key_pool;
         entry.type_pool = type_pool;
@@ -210,10 +231,34 @@ public class CppAssetManager2 {
   // may need to be purged.
   private ResTable_config configuration_ = new ResTable_config();
 
+  private static final Set<CppAssetManager2> INSTANCES =
+      Collections.newSetFromMap(new WeakHashMap<>());
+
+  {
+    synchronized (INSTANCES) {
+      INSTANCES.add(this);
+    }
+  }
+
+  /** apksim: clears resolved-value and bag caches on idle/standby trim; rebuilt lazily on demand. */
+  public static void trimIdle() {
+    List<CppAssetManager2> live;
+    synchronized (INSTANCES) {
+      live = new ArrayList<>(INSTANCES);
+    }
+    for (CppAssetManager2 am : live) {
+      am.cached_bags_.clear();
+      am.cachedResolvedValues.clear();
+    }
+  }
+
   // Cached set of bags. These are cached because they can inherit keys from parent bags,
   // which involves some calculation.
   //  private std.unordered_map<int, util.unique_cptr<ResolvedBag>> cached_bags_;
-  private final Map<Integer, ResolvedBag> cached_bags_ = new HashMap<>();
+  private final Map<Integer, ResolvedBag> cached_bags_ = new ConcurrentHashMap<>();
+
+  // Cached set of resolved resource values.
+  @VisibleForTesting final Map<Integer, ResolvedValue> cachedResolvedValues = new ConcurrentHashMap<>();
 
   //  };
 
@@ -444,9 +489,7 @@ public class CppAssetManager2 {
     // every manager built from the filtered table, not only this one, rebuilds its package groups when next
     // configured, or it would keep answering the first language's strings for the new one.
     CppApkAssets.ensureSystemLocale(configuration);
-    if (builtForSystemTable_ != CppApkAssets.systemTableGeneration() && apk_assets_ != null && !apk_assets_.isEmpty()) {
-      SetApkAssets(apk_assets_, false);
-    }
+    rebuildIfSystemTableChanged();
     final int diff = configuration_.diff(configuration);
     configuration_ = configuration;
 
@@ -454,6 +497,13 @@ public class CppAssetManager2 {
       RebuildFilterList();
       //      InvalidateCaches(static_cast<int>(diff));
       InvalidateCaches(diff);
+    }
+  }
+
+  /** Takes the packages of the framework's table as it is now, if it was read again since they were taken. */
+  private void rebuildIfSystemTableChanged() {
+    if (builtForSystemTable_ != CppApkAssets.systemTableGeneration() && apk_assets_ != null && !apk_assets_.isEmpty()) {
+      SetApkAssets(apk_assets_, false);
     }
   }
 
@@ -895,7 +945,8 @@ public class CppAssetManager2 {
     //     reinterpret_cast<final byte*>(entry.entry) + dtohs(entry.entry.size));
     // out_value.copyFrom_dtoh(*device_value);
     Res_value device_value = entry.get().entry.getResValue();
-    out_value.set(device_value.copy());
+    // Dynamic reference resolution replaces the output value when its package ID changes.
+    out_value.set(copyResourceValue(device_value));
 
     // Convert the package ID to the runtime assigned package ID.
     int err = entry.get().dynamic_ref_table.lookupResourceValue(out_value);
@@ -923,12 +974,99 @@ public class CppAssetManager2 {
   //  ApkAssetsCookie ResolveReference(ApkAssetsCookie cookie, Res_value in_out_value,
   //                                   ResTable_config in_out_selected_config, int* in_out_flags,
   //                                   int* out_last_reference);
+  @VisibleForTesting
+  static class ResolvedValue {
+    final ApkAssetsCookie cookie;
+    final Res_value value;
+    final ResTable_config selectedConfig;
+    final int flags;
+    final int lastReference;
+
+    ResolvedValue(
+        ApkAssetsCookie cookie,
+        Res_value value,
+        ResTable_config selectedConfig,
+        int flags,
+        int lastReference) {
+      this.cookie = cookie;
+      this.value = value != null ? new Res_value(value) : null;
+      this.selectedConfig = selectedConfig != null ? new ResTable_config(selectedConfig) : null;
+      this.flags = flags;
+      this.lastReference = lastReference;
+    }
+  }
+
   public ApkAssetsCookie ResolveReference(
+      ApkAssetsCookie cookie,
+      Ref<Res_value> inOutValue,
+      final Ref<ResTable_config> inOutSelectedConfig,
+      final Ref<Integer> inOutFlags,
+      final Ref<Integer> outLastReference) {
+    return resolveReference(
+        cookie, inOutValue, inOutSelectedConfig, inOutFlags, outLastReference, false);
+  }
+
+  public ApkAssetsCookie resolveReference(
+      ApkAssetsCookie cookie,
+      Ref<Res_value> inOutValue,
+      final Ref<ResTable_config> inOutSelectedConfig,
+      final Ref<Integer> inOutFlags,
+      final Ref<Integer> outLastReference,
+      boolean cacheValue) {
+    return PerfStatsCollector.getInstance()
+        .measure(
+            "ResolveReference",
+            () ->
+                resolveReferenceMeasured(
+                    cookie,
+                    inOutValue,
+                    inOutSelectedConfig,
+                    inOutFlags,
+                    outLastReference,
+                    cacheValue));
+  }
+
+  private ApkAssetsCookie resolveReferenceMeasured(
       ApkAssetsCookie cookie,
       Ref<Res_value> in_out_value,
       final Ref<ResTable_config> in_out_selected_config,
       final Ref<Integer> in_out_flags,
-      final Ref<Integer> out_last_reference) {
+      final Ref<Integer> outLastReference,
+      boolean cacheValue) {
+    if (in_out_value == null
+        || in_out_value.get() == null
+        || in_out_value.get().dataType != Res_value.TYPE_REFERENCE
+        || in_out_value.get().data == 0) {
+      return cookie;
+    }
+
+    final int originalFlags =
+        (in_out_flags != null && in_out_flags.get() != null) ? in_out_flags.get() : 0;
+    final int originalResId = in_out_value.get().data;
+    if (cacheValue) {
+      ResolvedValue cached = cachedResolvedValues.get(originalResId);
+      if (cached != null) {
+        PerfStatsCollector.getInstance().incrementCount("ResolveReference_hit");
+        in_out_value.set(cached.value != null ? new Res_value(cached.value) : null);
+        if (in_out_selected_config != null) {
+          in_out_selected_config.set(
+              cached.selectedConfig != null ? new ResTable_config(cached.selectedConfig) : null);
+        }
+        if (outLastReference != null) {
+          outLastReference.set(cached.lastReference);
+        }
+        if (in_out_flags != null) {
+          in_out_flags.set(originalFlags | cached.flags);
+        }
+        return cached.cookie;
+      }
+      PerfStatsCollector.getInstance().incrementCount("ResolveReference_miss");
+    } else {
+      PerfStatsCollector.getInstance().incrementCount("ResolveReference_nocache");
+    }
+
+    final Ref<Integer> lastRef = outLastReference != null ? outLastReference : new Ref<>(0);
+    int combinedFlags = 0;
     final int kMaxIterations = 20;
 
     for (int iteration = 0;
@@ -936,7 +1074,7 @@ public class CppAssetManager2 {
             && in_out_value.get().data != 0
             && iteration < kMaxIterations;
         iteration++) {
-      out_last_reference.set(in_out_value.get().data);
+      lastRef.set(in_out_value.get().data);
       final Ref<Integer> new_flags = new Ref<>(0);
       cookie =
           GetResource(
@@ -949,13 +1087,28 @@ public class CppAssetManager2 {
       if (cookie.intValue() == kInvalidCookie) {
         return K_INVALID_COOKIE;
       }
-      if (in_out_flags != null) {
-        in_out_flags.set(in_out_flags.get() | new_flags.get());
+      if (new_flags.get() != null) {
+        combinedFlags |= new_flags.get();
       }
-      if (out_last_reference.get() == in_out_value.get().data) {
+      if (lastRef.get() == in_out_value.get().data) {
         // This reference can't be resolved, so exit now and let the caller deal with it.
-        return cookie;
+        break;
       }
+    }
+
+    if (cacheValue) {
+      cachedResolvedValues.put(
+          originalResId,
+          new ResolvedValue(
+              cookie,
+              in_out_value.get(),
+              in_out_selected_config != null ? in_out_selected_config.get() : null,
+              combinedFlags,
+              lastRef.get()));
+    }
+
+    if (in_out_flags != null) {
+      in_out_flags.set(originalFlags | combinedFlags);
     }
     return cookie;
   }
@@ -1043,13 +1196,12 @@ public class CppAssetManager2 {
             return null;
           }
         }
-        Entry new_entry_ = new_entry[i] = new Entry();
+        Entry new_entry_ = new_entry[i] = new Entry(map_entry.value);
         new_entry_.cookie = cookie;
         new_entry_.key = new_key.get();
         new_entry_.key_pool = null;
         new_entry_.type_pool = null;
         new_entry_.style = resid;
-        new_entry_.value = map_entry.value.copy();
         final Ref<Res_value> valueRef = new Ref<>(new_entry_.value);
         int err = entry.dynamic_ref_table.lookupResourceValue(valueRef);
         new_entry_.value = valueRef.get();
@@ -1122,12 +1274,11 @@ public class CppAssetManager2 {
       if (child_key <= parent_entry.key) {
         // Use the child key if it comes before the parent
         // or is equal to the parent (overrides).
-        Entry new_entry_ = new_entry[newEntryIndex] = new Entry();
+        Entry new_entry_ = new_entry[newEntryIndex] = new Entry(map_entry.value);
         new_entry_.cookie = cookie;
         new_entry_.key = child_key;
         new_entry_.key_pool = null;
         new_entry_.type_pool = null;
-        new_entry_.value = map_entry.value.copy();
         new_entry_.style = resid;
         final Ref<Res_value> valueRef = new Ref<>(new_entry_.value);
         int err = entry.dynamic_ref_table.lookupResourceValue(valueRef);
@@ -1168,12 +1319,11 @@ public class CppAssetManager2 {
           return null;
         }
       }
-      Entry new_entry_ = new_entry[newEntryIndex] = new Entry();
+      Entry new_entry_ = new_entry[newEntryIndex] = new Entry(map_entry.value);
       new_entry_.cookie = cookie;
       new_entry_.key = new_key.get();
       new_entry_.key_pool = null;
       new_entry_.type_pool = null;
-      new_entry_.value = map_entry.value.copy();
       new_entry_.style = resid;
       final Ref<Res_value> valueRef = new Ref<>(new_entry_.value);
       int err = entry.dynamic_ref_table.lookupResourceValue(valueRef);
@@ -1336,20 +1486,22 @@ public class CppAssetManager2 {
                       };
 
                   // Create the filters here.
-                  impl.loaded_package_.ForEachTypeSpec(
-                      (TypeSpec spec, byte type_index) -> {
-                        FilteredConfigGroup configGroup =
-                            impl.filtered_configs_.editItemAt(type_index);
-                        // const auto iter_end = spec->types + spec->type_count;
-                        //   for (auto iter = spec->types; iter != iter_end; ++iter) {
-                        for (ResTable_type iter : spec.types) {
-                          if (iter.config.match(configuration_)) {
-                            ResTable_config this_config = ResTable_config.fromDtoH(iter.config);
-                            configGroup.configurations.add(this_config);
-                            configGroup.types.add(iter);
-                          }
-                        }
-                      });
+                  impl.loaded_package_.ForEachTypeSpec((TypeSpec spec, byte type_index) -> {
+                    FilteredConfigGroup configGroup = impl.filtered_configs_.editItemAt(type_index);
+                    // const auto iter_end = spec->types + spec->type_count;
+                    //   for (auto iter = spec->types; iter != iter_end; ++iter) {
+                    // A type with a mobile country code can't match a configuration without one,
+                    // so skip them all up front.
+                    ResTable_type[] types =
+                        configuration_.mcc == 0 ? spec.typesWithoutMcc : spec.types;
+                    for (ResTable_type iter : types) {
+                      if (iter.config.match(configuration_)) {
+                        ResTable_config this_config = ResTable_config.fromDtoH(iter.config);
+                        configGroup.configurations.add(this_config);
+                        configGroup.types.add(iter);
+                      }
+                    }
+                  });
                 }
               }
             });
@@ -1359,6 +1511,12 @@ public class CppAssetManager2 {
   // bitmask `diff`.
   //  void InvalidateCaches(int diff);
   private void InvalidateCaches(int diff) {
+    invalidateCaches(diff);
+  }
+
+  @VisibleForTesting
+  void invalidateCaches(int diff) {
+    cachedResolvedValues.clear();
     if (diff == 0xffffffff) {
       // Everything must go.
       cached_bags_.clear();
@@ -1367,14 +1525,8 @@ public class CppAssetManager2 {
 
     // Be more conservative with what gets purged. Only if the bag has other possible
     // variations with respect to what changed (diff) should we remove it.
-    // for (auto iter = cached_bags_.cbegin(); iter != cached_bags_.cend();) {
-    for (Integer key : new ArrayList<>(cached_bags_.keySet())) {
-      // if (diff & iter.second.type_spec_flags) {
-      if (isTruthy(diff & cached_bags_.get(key).type_spec_flags)) {
-        // iter = cached_bags_.erase(iter);
-        cached_bags_.remove(key);
-      }
-    }
+    // ConcurrentHashMap.values().removeIf avoids racing with trimIdle() clearing cached_bags_.
+    cached_bags_.values().removeIf(b -> isTruthy(diff & b.type_spec_flags));
   }
 
   // Creates a new Theme from this AssetManager.
@@ -1471,9 +1623,8 @@ public class CppAssetManager2 {
       // const auto bag_iter_end = reverse_bag_iterator(begin(bag));
       //     for (auto bag_iter = reverse_bag_iterator(end(bag)); bag_iter != bag_iter_end;
       // ++bag_iter) {
-      // apksim: the array read backwards, not a reversed copy of it in a list at each call.
-      for (int bag_idx = bag.entries.length - 1; bag_idx >= 0; bag_idx--) {
-        ResolvedBag.Entry bag_iter = bag.entries[bag_idx];
+      for (int i = bag.entries.length - 1; i >= 0; i--) {
+        ResolvedBag.Entry bag_iter = bag.entries[i];
         //   final int attr_resid = bag_iter.key;
         final int attr_resid = bag_iter == null ? 0 : bag_iter.key;
 
@@ -1534,13 +1685,14 @@ public class CppAssetManager2 {
         }
 
         ThemeEntry entry = last_type.entries[entry_idx];
-        if (entry == null) {
-          entry = last_type.entries[entry_idx] = new ThemeEntry();
-          entry.value = new Res_value();
-        }
-        if (force
+        if (entry == null
+            || force
             || (entry.value.dataType == Res_value.TYPE_NULL
                 && entry.value.data != Res_value.DATA_NULL_EMPTY)) {
+          if (entry == null) {
+            // Initialize the entry with its immutable bag value when the attribute is first added.
+            entry = last_type.entries[entry_idx] = new ThemeEntry();
+          }
           entry.cookie = bag_iter.cookie;
           entry.type_spec_flags |= bag.type_spec_flags;
           entry.value = bag_iter.value;
@@ -1633,6 +1785,13 @@ public class CppAssetManager2 {
           //          *in_out_type_spec_flags |= new_flags;
           in_out_type_spec_flags.set(in_out_type_spec_flags.get() | new_flags.get());
         }
+        return asset_manager_.resolveReference(
+            cookie,
+            in_out_value,
+            in_out_selected_config,
+            in_out_type_spec_flags,
+            out_last_ref,
+            true /* cacheValue */);
       }
       return asset_manager_.ResolveReference(
           cookie, in_out_value, in_out_selected_config, in_out_type_spec_flags, out_last_ref);
@@ -1647,29 +1806,34 @@ public class CppAssetManager2 {
       }
     }
 
-    // Sets this Theme to be a copy of `o` if `o` has the same AssetManager as this Theme.
-    // Returns false if the AssetManagers of the Themes were not compatible.
+    // Sets this Theme to be a copy of `o`.
+    // If `o` has a different AssetManager from this Theme, only system attributes are copied.
     //  boolean SetTo(final Theme& o);
+    @SuppressWarnings("ReferenceEquality")
     public boolean SetTo(final Theme o) {
+      return setTo(o, asset_manager_ != o.asset_manager_);
+    }
+
+    // Sets this Theme to be a copy of `o`.
+    // If `copyOnlySystem` is true, only attributes from the system package (0x01) are copied.
+    public boolean setTo(final Theme o, boolean copyOnlySystem) {
       if (this == o) {
+        return true;
+      }
+      if (!copyOnlySystem && asset_manager_ != o.asset_manager_) {
+        setToAcrossAssetManagers(o);
         return true;
       }
 
       type_spec_flags_ = o.type_spec_flags_;
 
-      boolean copy_only_system = asset_manager_ != o.asset_manager_;
-
       // for (int p = 0; p < packages_.size(); p++) {
       //   final Package package_ = o.packages_[p].get();
-      // apksim: a copy allocates only what the other theme holds. Robolectric's made a ThemePackage (a 256-slot array)
-      // for each of the 256 package ids the other theme lacks, all but two or three, and an entry object for every
-      // unset attribute slot of a type: ~270 KB and thousands of objects per copy, and every themed context an app
-      // makes (each ContextThemeWrapper, so each dialog, toolbar and inflated view with android:theme) copies its
-      // parent's theme. Readers take a null package, type or entry as unset (GetAttribute, ApplyStyle).
       for (int p = 0; p < packages_.length; p++) {
         ThemePackage package_ = o.packages_[p];
-        if (package_ == null || (copy_only_system && p != 0x01)) {
+        if (package_ == null || (copyOnlySystem && p != 0x01)) {
           // The other theme doesn't have this package, clear ours.
+          // ApplyStyle creates package storage when an attribute in this package is added.
           packages_[p] = null;
           continue;
         }
@@ -1700,11 +1864,15 @@ public class CppAssetManager2 {
           ThemeEntry[] newEntries = copied_data.entries = new ThemeEntry[type.entry_count];
           for (int i = 0; i < type.entry_count; i++) {
             ThemeEntry entry = type.entries[i];
-            if (entry == null) continue;
+            // AOSP copies unset entries as zeroes. Here they stay null until ApplyStyle sets them.
+            // https://android.googlesource.com/platform/frameworks/base/+/android-9.0.0_r12/libs/androidfw/AssetManager2.cpp#1087
+            if (entry == null) {
+              continue;
+            }
             ThemeEntry newEntry = new ThemeEntry();
             newEntry.cookie = entry.cookie;
             newEntry.type_spec_flags = entry.type_spec_flags;
-            newEntry.value = entry.value.copy();
+            newEntry.value = copyResourceValue(entry.value);
             newEntries[i] = newEntry;
           }
 
@@ -1715,8 +1883,108 @@ public class CppAssetManager2 {
       return true;
     }
 
-    //
+    // apksim: what Theme::SetTo has done since Android 11 (android17-release libs/androidfw/AssetManager2.cpp).
+    // Robolectric copies every package with the source's cookies and package ids, so a theme given to another APK's
+    // resources took attributes that mean something else there.
+    // ResourcesManager gives every AssetManager an APK is in the same ApkAssets, so identity tells what they share.
+    @SuppressWarnings("ReferenceEquality")
+    private void setToAcrossAssetManagers(final Theme o) {
+      // Packages are matched by identity below, so both must hold the same ones. AssetManager.setThemeTo has both locks.
+      o.asset_manager_.rebuildIfSystemTableChanged();
+      asset_manager_.rebuildIfSystemTableChanged();
+      List<CppApkAssets> srcAssets = o.asset_manager_.GetApkAssets();
+      List<CppApkAssets> dstAssets = asset_manager_.GetApkAssets();
+      int[] dstCookie = new int[srcAssets.size()];
+      for (int i = 0; i < dstCookie.length; i++) {
+        dstCookie[i] = kInvalidCookie;
+        for (int j = 0; j < dstAssets.size(); j++) {
+          if (srcAssets.get(i) == dstAssets.get(j)) {
+            dstCookie[i] = j;
+            break;
+          }
+        }
+      }
+
+      Clear();
+      type_spec_flags_ = o.type_spec_flags_;
+      for (int p = 0; p < o.packages_.length; p++) {
+        ThemePackage from = o.packages_[p];
+        if (from == null) continue;
+        for (int t = 0; t < from.types.length; t++) {
+          ThemeType type = from.types[t];
+          if (type == null) continue;
+          for (int i = 0; i < type.entry_count; i++) {
+            ThemeEntry entry = type.entries[i];
+            if (entry == null) continue;
+            int cookie = entry.cookie.intValue();
+            int mapped = cookie >= 0 && cookie < dstCookie.length ? dstCookie[cookie] : kInvalidCookie;
+            Res_value value = copyResourceValue(entry.value);
+            boolean reference =
+                (value.dataType == Res_value.TYPE_ATTRIBUTE
+                        || value.dataType == Res_value.TYPE_REFERENCE
+                        || value.dataType == Res_value.TYPE_DYNAMIC_ATTRIBUTE
+                        || value.dataType == Res_value.TYPE_DYNAMIC_REFERENCE)
+                    && value.data != 0;
+            if (mapped == kInvalidCookie) {
+              // Not in the destination: only a literal means the same there.
+              if (reference || value.dataType == Res_value.TYPE_STRING) continue;
+              mapped = 0;
+            } else if (reference) {
+              int id = packageIdIn(o, cookie, get_package_id(value.data));
+              if (id < 0) continue;
+              value = new Res_value(value.dataType, fix_package_id(value.data, id));
+            }
+
+            int attributePackage = p;
+            if (p != 0x01) {
+              int attribute = (p << 24) | (t << 16) | i;
+              ApkAssetsCookie owner =
+                  o.asset_manager_.FindEntry(attribute, (short) 0, new Ref<FindEntryResult>(null));
+              if (owner.intValue() == kInvalidCookie || dstCookie[owner.intValue()] == kInvalidCookie) continue;
+              attributePackage = packageIdIn(o, owner.intValue(), p);
+              if (attributePackage < 0) continue;
+            }
+
+            ThemePackage to = packages_[attributePackage];
+            if (to == null) to = packages_[attributePackage] = new ThemePackage();
+            ThemeType toType = to.types[t];
+            if (toType == null) {
+              toType = to.types[t] = new ThemeType();
+              toType.entry_count = type.entry_count;
+              toType.entries = new ThemeEntry[type.entry_count];
+            } else if (toType.entry_count < type.entry_count) {
+              toType.entries = Arrays.copyOf(toType.entries, type.entry_count);
+              toType.entry_count = type.entry_count;
+            }
+            ThemeEntry copy = new ThemeEntry();
+            copy.cookie = ApkAssetsCookie.forInt(mapped);
+            copy.type_spec_flags = entry.type_spec_flags;
+            copy.value = value;
+            toType.entries[i] = copy;
+          }
+        }
+      }
+    }
+
+    // The id here of the package that has [packageId] in `o` and comes from its APK [cookie], or -1.
+    private int packageIdIn(Theme o, int cookie, int packageId) {
+      for (LoadedPackage loaded : o.asset_manager_.GetApkAssets().get(cookie).GetLoadedArsc().GetPackages()) {
+        if (o.asset_manager_.assignedPackageId(loaded) == packageId) return asset_manager_.assignedPackageId(loaded);
+      }
+      return -1;
+    }
   } // namespace android
+
+  // AssetManager2::GetAssignedPackageId, which Robolectric has not.
+  @SuppressWarnings("ReferenceEquality")
+  private int assignedPackageId(LoadedPackage loaded) {
+    for (PackageGroup group : package_groups_) {
+      for (ConfiguredPackage p : group.packages_) {
+        if (p.loaded_package_ == loaded) return group.dynamic_ref_table.mAssignedPackageId & 0xff;
+      }
+    }
+    return -1;
+  }
 
   public List<AssetPath> getAssetPaths() {
     ArrayList<AssetPath> assetPaths = new ArrayList<>(apk_assets_.size());

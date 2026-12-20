@@ -92,9 +92,9 @@ public class SimRunner extends RobolectricTestRunner {
       .bind(SdkPicker.class, OneSdk.class).build();
 
   /**
-   * Every test runs on the one framework this runtime ships (API 36), whatever the APK targets. Robolectric's picker
-   * takes the manifest's targetSdk when a class has no @Config(sdk): an app targeting 37, which is not enabled, had its
-   * test classes left with no tests to run (Host itself carries @Config(sdk = 36)).
+   * Every test runs on the one framework this runtime ships (API 37), whatever the APK targets. Robolectric's picker
+   * takes the manifest's targetSdk when a class has no @Config(sdk): an app targeting a newer SDK, which is not enabled, had its
+   * test classes left with no tests to run (Host itself carries @Config(sdk = 37)).
    */
   public static final class OneSdk implements SdkPicker {
     private final SdkCollection sdks;
@@ -106,7 +106,7 @@ public class SimRunner extends RobolectricTestRunner {
 
     @Override
     public List<Sdk> selectSdks(ConfigurationStrategy.Configuration configuration, UsesSdk usesSdk) {
-      return List.of(sdks.getSdk(36));
+      return List.of(sdks.getSdk(37));
     }
   }
 
@@ -302,6 +302,9 @@ public class SimRunner extends RobolectricTestRunner {
     public void setUpApplicationState(String testName, ConfigurationStrategy.Configuration config, AndroidManifest manifest) {
       ThreadQos.ui();  // the Android main thread, before the app's first code (Application.onCreate) runs on it
       Timing.detail("setup-app-state");
+      // Android 17's lock-free queue leaves mMessages empty, which Host (settle's due messages), RealTimeClock (barriers)
+      // and Uia read: the older one, which 17 still has, before the first Looper is made. The first call decides.
+      android.os.MessageQueue.setUseDeliQueue(false);
       conscryptAhead();
       java.util.function.Supplier<AndroidManifest> deferred = deferredApkSetup;
       if (deferred != null) {
@@ -608,6 +611,7 @@ public class SimRunner extends RobolectricTestRunner {
 
   private static final String[][] BASE_SHADOWS = {
       {"android.graphics.drawable.RippleDrawable", "dev.apksim.ShadowFastRipple", "0"},
+      {"android.view.DisplayEventReceiver", "dev.apksim.ShadowSimDisplayEventReceiver", "0"},
       {"android.widget.Magnifier", "dev.apksim.ShadowSimMagnifier", "0"},
       {"android.view.KeyCharacterMap", "dev.apksim.ShadowDeviceKeyCharacterMap", "0"},
       {"android.hardware.biometrics.BiometricManager", "dev.apksim.ShadowNoBiometrics", "0"},
@@ -659,6 +663,7 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.view.WindowManagerImpl", "dev.apksim.ShadowSimWindowManagerImpl", "0"},
       {"android.graphics.RenderNode", "dev.apksim.gpu.ShadowGpuRenderNode", "1"},
       {"android.graphics.RenderEffect", "dev.apksim.gpu.ShadowGpuRenderEffect", "1"},
+      {"android.view.ViewConfiguration", "dev.apksim.ShadowSimViewConfiguration", "0"},
       {"android.graphics.BaseRecordingCanvas", "dev.apksim.gpu.ShadowGpuRecordingCanvas", "1"},
       {"android.graphics.RecordingCanvas", "dev.apksim.gpu.ShadowGpuRecordingCanvas$Recording", "1"},
       {"android.view.accessibility.AccessibilityManager", "dev.apksim.ShadowSimUiAutomation$ShadowSimAccessibilityManager", "0"},
@@ -693,7 +698,7 @@ public class SimRunner extends RobolectricTestRunner {
 
   @Override
   protected Config buildGlobalConfig() {
-    return new Config.Builder().setSdk(36).build();
+    return new Config.Builder().setSdk(37).build();
   }
 
   @Override
