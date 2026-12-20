@@ -1334,6 +1334,16 @@ public final class Serve {
       return;
     }
     switch (r.method() + " " + r.path()) {
+      case "GET /trace" -> {
+        if (!allowRec) {
+          Http.text(out, 403, "the server does not allow recordings");
+          return;
+        }
+        try (InputStream page = Serve.class.getResourceAsStream("trace-viewer.html")) {
+          Http.respond(out, 200, "text/html; charset=utf-8", page.readAllBytes(), "X-Frame-Options: DENY",
+              "Content-Security-Policy: frame-ancestors 'none'");
+        }
+      }
       case "GET /" -> {
         String compare = r.param("compare");
         if (compare != null && !compare.matches("[A-Za-z0-9]{1,40},[A-Za-z0-9]{1,40}")) {
@@ -1596,18 +1606,21 @@ public final class Serve {
       return;
     }
     String rid = what.substring("recordings/".length());
-    Path f = null;
-    if (s != null) f = s.recording(rid);
-    else {
-      Session.Kept k = keptOf(sid);
-      Path c = k == null || !k.rids().contains(rid) ? null : k.dir().resolve(rid + ".apkrec");
-      if (c != null && Files.isRegularFile(c, java.nio.file.LinkOption.NOFOLLOW_LINKS)) f = c;
-    }
+    Path f = recording(s, sid, rid);
     if (f == null) {
       Http.text(out, 404, "no such recording yet (rec save answers with its id; the file appears when it is written)");
       return;
     }
     Http.file(out, f, "application/octet-stream");
+  }
+
+  /** The same server-issued ids for downloads and for taking over a recording, including after its tab closes. */
+  private Path recording(Session s, String sid, String rid) {
+    if (s != null) return s.recording(rid);
+    Session.Kept k = keptOf(sid);
+    if (k == null || !k.rids().contains(rid)) return null;
+    Path f = k.dir().resolve(rid + ".apkrec");
+    return Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS) ? f : null;
   }
 
   /**
@@ -1828,6 +1841,26 @@ public final class Serve {
     else Http.json(out, 200, "{\"forgot\":" + n + "}");
   }
 
+  /** Hold the unpacked recording across servers sharing this state folder, including while importing its data. */
+  Path createReplayDir(String id) throws IOException {
+    String name = "replay-s" + id;
+    if (!holdSeed(name)) throw new IOException("could not reserve the replay folder");
+    try {
+      return Files.createDirectory(logs.resolve(name));
+    } catch (IOException | RuntimeException e) {
+      releaseSeed(name);
+      throw e;
+    }
+  }
+
+  void dropReplayDir(Path dir) {
+    try {
+      SlotPack.deleteTree(dir);
+    } finally {
+      releaseSeed(dir.getFileName().toString());
+    }
+  }
+
   /**
    * Serve's seed slots (`cache/data/<package>/ks<hex>-0`: kept or restored data) that no instance holds and no session
    * of this server names, untouched for an hour: left by a server that stopped between unpacking and its session's end.
@@ -1835,6 +1868,16 @@ public final class Serve {
    * ends (Session.keepData), so another server's sweep never takes one being packed.
    */
   private void dropUnusedSeeds() {
+    // A server killed during a takeover can leave the HAR and checkpoint here. Only the holder can
+    // create or remove this directory. A second server starting up must leave a live session alone.
+    try (var dirs = Files.newDirectoryStream(logs, "replay-s*")) {
+      for (Path dir : dirs) {
+        String name = dir.getFileName().toString();
+        if (name.matches("replay-s[0-9a-f]{12}") && holdSeed(name)) dropReplayDir(dir);
+      }
+    } catch (IOException e) {
+      System.err.println("[serve] could not sweep replays: " + e);
+    }
     try (var pkgs = Files.newDirectoryStream(state.resolve("cache/data"))) {
       for (Path pkg : pkgs) {
         try (var slots = Files.newDirectoryStream(pkg, "ks*-0")) {
@@ -2036,6 +2079,10 @@ public final class Serve {
       Http.text(out, 400, "expected a WebSocket upgrade");
       return;
     }
+    if (!beam && r.param("replay") != null && !allowRec) {
+      Http.text(out, 403, "the server does not allow recordings");
+      return;
+    }
     // Issue 221: a kept session's key (`keep=KEY`), and what a start does when another session has it (`keepBusy=fresh`,
     // the default: it runs without the kept data and keeps nothing; `refuse`: 409, before the upgrade).
     String keepKey = beam ? null : r.param("keep");
@@ -2111,6 +2158,26 @@ public final class Serve {
       ws.sendText("x no such app (an upload is kept for a day after its last use)");
       ws.close("no such app");
       return;
+    }
+    Session.Takeover takeover = null;
+    String replay = r.param("replay");
+    if (!beam && replay != null) {
+      String until = r.param("until"), network = r.param("replayNetwork");
+      if (!replay.matches("[0-9a-f]{12}[.][0-9a-f]{12}") || until == null || !until.matches("[0-9]{1,18}")
+          || !("recorded".equals(network) || "live".equals(network) || "handoff".equals(network))
+          || keepKey != null || r.param("restore") != null || r.param("open") != null || r.param("orientation") != null) {
+        ws.sendText("x invalid recording, time, network or conflicting launch options");
+        ws.close("invalid replay");
+        return;
+      }
+      String sid = replay.substring(0, 12);
+      Path file = recording(sessions.get(sid), sid, replay.substring(13));
+      if (file == null) {
+        ws.sendText("x no such recording (it may have expired)");
+        ws.close("no recording");
+        return;
+      }
+      takeover = new Session.Takeover(file, Long.parseLong(until), network);
     }
     String restore = r.param("restore");
     if (!beam && allowBeam && restore != null && seed == null) {
@@ -2217,6 +2284,7 @@ public final class Serve {
       byte[] id = new byte[6];
       RANDOM.nextBytes(id);
       session = new Session(this, HexFormat.of().formatHex(id), app, options, ws);
+      if (takeover != null) session.takeOver(takeover);
       session.seedSlot = seed;  // the agent's moved data, or the server's restored data
       if (keepKey != null) {
         if (keepId == null) session.keptState = "off";
