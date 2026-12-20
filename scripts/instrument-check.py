@@ -12,11 +12,14 @@ the end; *-docker ones run it through a stand-in `docker run` whose "container" 
 group, as a real one is, and so ends only by `docker rm -f`; interrupt-* send instrument.py a SIGINT (Ctrl-C) instead;
 init-error-* list a class's initializationError, which --isolate and list-based shards leave out (--keep-class-errors).
 The real thing is ProcessDeathTest with `-e hangOnPurpose true` and a --test-timeout (CI's linux-smoke job).
+Every scenario also checks what the run says bounded it (accounting.py): each process counted once, and no CPU or memory
+for docker clients (exec-docker: `docker exec`); descriptors runs more processes than it may have files open; account and account-reap check the sums, and `limits` the line naming the limit, on made-up runs.
 """
 import concurrent.futures, fcntl, gzip, json, math, os, re, signal, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(sys.argv[0]))
+import accounting  # noqa: E402  (beside this script)
 
 
 def selectors(s):
@@ -84,6 +87,8 @@ def fake():
     universe = [(f"{pre}C{c:03d}", f"m{m}") for c in range(300 if big else 3) for m in range(10 if big else 3)]
     if sc == "parameterized":  # JUnit Parameterized names: a comma (and here a backslash) in them
         universe = [("p.C000", m) for m in ("m0", "test[0: a, b]", "test[1: c\\d, e]", "m3")] + universe[3:]
+    if sc == "descriptors":
+        universe = [(f"p.C{c:03d}", f"m{m}") for c in range(10) for m in range(10)]
     if sc.startswith(("init-error-only", "init-error-incomplete")):  # nothing but p.Empty's initializationError
         universe = []
     keep, drop = selectors(e.get("class", "")), selectors(e.get("notClass", ""))
@@ -129,6 +134,9 @@ def fake():
         sys.exit(1)
     if sc == "hang-startup":
         hang(state, "p.Startup", "boot")
+    if sc.startswith("account"):  # a known amount of CPU, and for one test's process of memory
+        blob = b"x" * (96 << 20) if ("p.C001", "m2") in tests else b""
+        burn(BURNT)
     for n, (c, m) in enumerate(tests):
         if sc.startswith("before-class") and c == "p.C001":
             if m == "m0":
@@ -186,6 +194,11 @@ def fake():
             block(c, "null", n + 1, 1)  # C002's @AfterClass fails: one more result, which fills numtests
             block(c, "null", n + 1, -2, "java.lang.IllegalStateException: @AfterClass failed")
     print("INSTRUMENTATION_CODE: -1")
+    if sc == "account-reap":  # its result, then a teardown that costs CPU and, for one process, outlives --reap-early
+        print("APKSIM_EXIT: 0", flush=True)
+        burn(BURNT)
+        if ("p.C002", "m2") in tests:
+            time.sleep(300)
     if sc == "reap-early-hang":  # reports its status as apksim does (-Dapksim.exitMarks), then a teardown that never ends
         print("APKSIM_EXIT: 0", flush=True)
         child = subprocess.Popen(["sleep", "300"])  # (holds the pipes too, as a child of the launcher could)
@@ -194,6 +207,15 @@ def fake():
         time.sleep(300)
     if sc == "at-exit" or (sc == "group-at-exit" and len(tests) > 1):
         sys.exit(134)
+
+
+BURNT = 0.4  # account*: the CPU seconds a process with tests uses (account-reap: twice, before and after its result)
+
+
+def burn(seconds):
+    end = time.process_time() + seconds
+    while time.process_time() < end:
+        pass
 
 
 def hang(state, c, m):
@@ -452,6 +474,15 @@ SCENARIOS = {
     "group-dies-rest": (1, 5, 9, ["p.C000#m1"]),
     # Each group of two exits with 134 after its tests passed: nothing to put it on, so a failed "(run)" entry a group,
     # even with --retry-isolated (no test failed, so none is retried).
+    # What bounded a run: groups of two from a pool, each process burning 0.4 CPU-s and C001#m2's holding 96 MB: the
+    # run's CPU is its processes', each counted once. account-reap: every process burns as much again after its result
+    # (--reap-early 2), and one never ends its teardown and is killed: that CPU counts too.
+    "account": (0, 7, 9, []),
+    "account-reap": (0, 10, 9, []),
+    # 100 tests, each in a process with two pipes, at 128 files open at most: each one's are closed when it has ended.
+    "descriptors": (0, 101, 100, []),
+    # `--apksim "docker exec CONTAINER"` is a client too, though it starts no container.
+    "exec-docker": (0, 1, 9, []),
     "group-at-exit": (1, 7, 12, [f"(run)#incomplete (the group starting at p.C00{c}#m0)" for c in range(3)]),
 }
 IGNORED_TESTS = {sc: {("p.C001", "m1"), ("p.C002", "m0"), ("p.C002", "m1"), ("p.C002", "m2")}
@@ -491,6 +522,12 @@ def extra_args(sc, d):
         return ["--isolate", "-j", "3", "--prewarm", "off" if sc == "pool-off" else "5"]
     if sc == "isolate-phases":
         return ["--isolate", "-j", "3"]
+    if sc == "descriptors":
+        return ["--isolate", "-j", "4"]
+    if sc == "account":
+        return ["--isolate", "-j", "2", "--group-size", "2"]
+    if sc == "account-reap":
+        return ["--isolate", "-j", "3", "--reap-early", "2"]
     if sc.startswith("group"):
         out = ["--isolate", "-j", "2", "--group-size", "3" if sc in ("group-seconds", "group-dies-rest") else "2"]
         if sc == "group-seconds":
@@ -555,11 +592,14 @@ def run_scenario(item):
                 f.write(f'#!/bin/sh\nexec "{sys.executable}" "{os.path.abspath(sys.argv[0])}" --fake-docker "$@"\n')
             os.chmod(docker, 0o755)
             launcher = f"{docker} run --rm -v {d}:/work apksim:check"
+            if sc == "exec-docker":
+                launcher = f"{docker} exec check"
             if sc.startswith("cidfile"):
                 launcher = f"{docker} run --cidfile {d}/user.cid --rm -v {d}:/work apksim:check"
         start = time.time()
         xargs = extra_args(sc, d)
-        p = subprocess.Popen([sys.executable, os.path.join(HERE, "instrument.py"), "--apksim", launcher,
+        p = subprocess.Popen((["/bin/sh", "-c", 'ulimit -n 128; exec "$@"', "sh"] if sc == "descriptors" else [])
+                             + [sys.executable, os.path.join(HERE, "instrument.py"), "--apksim", launcher,
                               "app.apk", "test.apk", "--xml", xml, "-e", "other", "kept"]
                              + (["--shards", str(SHARDS[sc])] if sc in SHARDS else []) + xargs,
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -597,6 +637,7 @@ def run_scenario(item):
                  for c in ET.parse(xml).iter("testcase")} if os.path.exists(xml) else {}
         values = {f"{c.get('classname')}#{c.get('name')}": {q.get("name"): q.get("value") for q in c.iter("property")}
                   for c in ET.parse(xml).iter("testcase")} if os.path.exists(xml) else {}
+        run = {q.get("name"): q.get("value") for q in ET.parse(xml).getroot().findall("properties/property")} if os.path.exists(xml) else {}
         cases = [(c, m, f) for c, m, f, _ in cases]
         got_failed = sorted(f"{c}#{m}" for c, m, f in cases if f)
         if failed == ["*"] and len(got_failed) == 1 and not got_failed[0].startswith("("):
@@ -657,7 +698,32 @@ def run_scenario(item):
                     if lo <= hi:
                         expected_order.append(srt[hi]); hi -= 1
             expected_order = ["#".join(t) for t in expected_order]
+        client = "docker" in sc or sc.startswith("cidfile")
+        started = bool(run) or bool(ran) and not sc.startswith("interrupt")  # (a stopped run has no report)
+        spent = [float(v["apksim.cpu_seconds"]) for v in values.values() if "apksim.cpu_seconds" in v]
+        total = float(run.get("apksim.run.cpu_seconds", 0))
+        # Every process: those that were given tests or the listing, pooled ones closed unused, one that died waiting.
+        whole = len(calls) // 2 + len(unused) + sc.startswith(("pool-dies-waiting", "pool-hangs-waiting"))
+        burns = {"account": 6 * BURNT, "account-reap": 9 * 2 * BURNT}.get(sc)
         problems = [p for p, bad in [
+            ("nothing about what bounded the run", started and ("what bounded this run:\n  slots " not in r.stderr or not run)),
+            ("accounting failed", "could not say what bounded" in r.stderr),
+            (f"{run.get('apksim.run.processes')} processes accounted for, not {whole}", started
+             and run.get("apksim.run.processes") != str(whole)),
+            (f"{run.get('apksim.run.processes_not_counted')} processes without a CPU time", "apksim.run.processes_not_counted" in run),
+            ("no CPU or memory of the run", started and not client
+             and not {"apksim.run.cpu_seconds", "apksim.run.peak_rss_mb", "apksim.run.together_mb_max"} <= set(run)),
+            ("a docker client's CPU or memory", client and ({k for v in values.values() for k in v} | set(run))
+             & {"apksim.cpu_seconds", "apksim.peak_rss_mb", "apksim.run.cpu_seconds", "apksim.run.cores_busy", "apksim.run.peak_rss_mb"}),
+            (f"the tests' CPU ({sum(spent):.2f} s) is more than the run's ({total:.2f} s)", bool(run) and sum(spent) > total + 0.01 * len(spent)),
+            (f"{total:.2f} CPU-s in all, {sum(spent):.2f} of them the tests', for {burns or 0:.1f} burnt", burns is not None
+             # (On an overloaded machine --reap-early ends a teardown still burning: less than all of it is right then.)
+             and not ((0 if "was killed" in r.stderr else burns) <= sum(spent) <= total < 1.7 * burns)),
+            ("a peak of memory missing, or on the wrong test", sc.startswith("account")
+             and not (all("apksim.peak_rss_mb" in v for v in values.values()) and
+                      float(values["p.C001#m2"]["apksim.peak_rss_mb"]) > 90 > float(values["p.C000#m2"]["apksim.peak_rss_mb"]))),
+            (f"a limit named for a run this short: {run.get('apksim.run.limit')}", "apksim.run.limit" in run
+             and float(run["apksim.run.wall_seconds"]) < 10),  # (an overloaded machine can make it a long one)
             (f"exit {r.returncode}, expected {status}", r.returncode != status),
             (f"{len(calls) // 2} processes, expected {processes}", len(calls) // 2 not in (processes if isinstance(processes, tuple) else (processes,))),
             (f"{len(cases)} entries, expected {entries}", len(cases) != entries),
@@ -676,7 +742,7 @@ def run_scenario(item):
             ("no process that hung", sc.startswith(("hang", "interrupt", "docker", "cidfile-hang")) and not pids),
             ("no container ID in the user's --cidfile", sc.startswith("cidfile")
              and not read(os.path.join(d, "user.cid")).strip().isdigit()),
-            ("not ended by docker rm -f", ("docker" in sc and sc != "pool-docker" or sc == "cidfile-hang") and not os.path.exists(os.path.join(d, "docker-kills"))),
+            ("not ended by docker rm -f", ("docker" in sc and sc not in ("pool-docker", "exec-docker") or sc == "cidfile-hang") and not os.path.exists(os.path.join(d, "docker-kills"))),
             ("no process.txt saying it timed out", sc == "hang" and not any(
                 "timed out after 2 s" in open(f).read() for f in process_txt if os.path.exists(f))),
             ("p.Empty's warning " + ("printed though kept" if sc.endswith("-keep") else "missing"),
@@ -728,9 +794,147 @@ def run_scenario(item):
         return sc, problems, r.stdout.strip(), r.stderr[-3000:]
 
 
+class FakeMachine:
+    """accounting.Machine for check_limits: [busy] of [cores] busy throughout, and what [stress] says happened."""
+    def __init__(self, cores=12, busy=6.0, memory=24, stress=None):
+        self.cores, self.busy, self.memory, self.end_stress = float(cores), busy, memory * 2 ** 30, stress or {}
+
+    def cpu(self):
+        return (1e9, None, None)
+
+    def busy_cores(self, a, b):
+        return self.busy
+
+    def stress(self):
+        return self.end_stress
+
+
+def made_up(turns, slots, flag, machine, cpu, peak_mb=500, timings=False, containers=False, listing=3.0, lost=0):
+    """accounting's report on a made-up run: [turns] as (start, end, longest test's seconds), each a process of five
+    tests that used [cpu] CPU-s and held [peak_mb], after a listing of [listing] s."""
+    account = accounting.Account()
+    account.at, account.machine, account.containers = 0.0, machine, containers
+    account.stress = {k: 0 for k in machine.end_stress}
+    if listing:
+        account.turns.append(accounting.Turn(0.0, listing, {("p.C", "listed"): [0.1, 0.2]}, True))
+    for n, (start, end, longest) in enumerate(turns):
+        short = (end - start - longest - 1) / 4
+        tests = {("p.C%d" % n, "long"): [start + 0.5, start + 0.5 + longest]}
+        tests.update({("p.C%d" % n, "m%d" % i): [start + 0.5 + longest + i * short, start + 0.5 + longest + (i + 1) * short]
+                      for i in range(4)})
+        account.turns.append(accounting.Turn(start, end, tests, False))
+        q = accounting.Process(start)
+        account.processes.append(q)
+        q.reaped, q.ended = True, end
+        if not containers and n >= lost:
+            q.cpu, q.peak = cpu, peak_mb * 2 ** 20
+    return account.report(slots, flag, timings, at=max(t[1] for t in turns))
+
+
+def check_limits():
+    """The line that names the limit, on runs where it is known; and the readings of a Linux container's limits."""
+    full = [(3.0 + 5 * k, 8.0 + 5 * k, 1.0) for k in range(8) for _ in range(4)]  # 4 slots full for 40 s: 160 slot-s
+    shards = [(0.0, 12.0, 1.0), (0.0, 14.0, 1.0), (0.0, 13.0, 1.0), (0.0, 36.0, 1.0)]
+    G = 2 ** 30
+    problems = []
+    for name, want, word, report in [
+        ("full slots, full cores", "cpu", "11.0 of 12 cores", made_up(full, 4, "-j", FakeMachine(busy=11.0), 14)),
+        ("full cores, most of it others'", "other-load", "3.0 of them", made_up(full, 4, "-j", FakeMachine(busy=11.0), 129 / 32)),
+        ("full cores, over half of it this run's", "cpu", "6.3 with this run", made_up(full, 4, "-j", FakeMachine(busy=11.0), 8.5)),
+        ("full slots, free cores", "slots", "try -j 7", made_up(full, 4, "-j", FakeMachine(busy=6.2), 6)),
+        ("the same, cores used by others", None, "", made_up(full, 4, "-j", FakeMachine(busy=9.6), 6)),
+        ("the same, memory for no more", None, "", made_up(full, 4, "-j", FakeMachine(busy=6.2, memory=3), 6)),
+        ("the same, the machine's counters unreadable", None, "", made_up(full, 4, "-j", FakeMachine(busy=None), 6)),
+        ("the same, a tenth of the processes' CPU unknown", None, "", made_up(full, 4, "-j", FakeMachine(busy=6.2), 6, lost=4)),
+        ("one process, free cores", "slots", "try --shards 4", made_up([(0.0, 94.0, 2.0)], 1, None, FakeMachine(busy=2.0), 48, listing=0)),
+        ("one process on two cores", None, "", made_up([(0.0, 94.0, 2.0)], 1, None, FakeMachine(cores=2, busy=0.6), 48, listing=0)),
+        ("one of several machines' shards", "slots", "more of the shards", made_up([(0.0, 94.0, 2.0)], 1, "--shard", FakeMachine(busy=2.0), 48, listing=0)),
+        ("a test nearly as long as the run", "longest-test", "p.C0#long took 30.0 s",
+         made_up([(3.0, 34.5, 30.0), (3.0, 20.0, 2.0)], 2, "-j", FakeMachine(), 9)),
+        ("shards ending far apart", "longest-shard", "--timings", made_up(shards, 4, "--shards", FakeMachine(busy=9.5), 20, listing=0)),
+        ("the same, by --timings", "longest-shard", "already finished", made_up(shards, 4, "--shards", FakeMachine(busy=9.5), 20, listing=0, timings=True)),
+        ("the same, with cores free too", "longest-shard", "", made_up([(0.0, 15.0, 1.0)] * 3 + [(0.0, 31.0, 1.0)], 4, "--shards", FakeMachine(busy=3.5), 10, listing=0)),
+        ("processes killed for memory", "memory", "ended 2 of", made_up(full, 4, "-j", FakeMachine(memory=2, stress={"killed": 2}), 6)),
+        ("a process killed on a host these nearly fill", "memory", "ended 1 of", made_up(full, 4, "-j", FakeMachine(memory=3, stress={"host_killed": 1}), 6)),
+        ("a process killed on a host with room", "slots", "", made_up(full, 4, "-j", FakeMachine(busy=6.2, memory=64, stress={"host_killed": 1}), 6)),
+        ("a machine that swapped", "memory", "swapped 9.0 GB", made_up(full, 4, "-j", FakeMachine(memory=4, stress={"swapped": 9 * G}), 6, 900)),
+        ("a machine that swapped for others", "slots", "", made_up(full, 4, "-j", FakeMachine(busy=6.2, stress={"swapped": 9 * G}), 6)),
+        ("ten seconds' work", None, "", made_up([(0.0, 9.0, 7.9)], 1, None, FakeMachine(busy=1.0), 5, listing=0)),
+        ("containers", None, "", made_up(full, 4, "-j", FakeMachine(busy=6.2), 6, containers=True)),
+        ("containers, one long test", "longest-test", "", made_up([(3.0, 34.5, 30.0), (3.0, 20.0, 2.0)], 2, "-j", FakeMachine(), 9, containers=True)),
+    ]:
+        got = report["limit"] or (None, "")
+        if got[0] != want or word not in got[1]:
+            problems.append(f"{name}: {got}, expected {want} with '{word}'")
+        if not all(isinstance(v, str) for _, v in accounting.properties(report)) or not accounting.lines(report):
+            problems.append(f"{name}: no text")
+    r = made_up(full, 4, "-j", FakeMachine(), 6)
+    for key, want in (("wall", 43), ("busy", 163), ("idle", 9), ("cpu", 192), ("first_test", 3.5), ("tail", 0), ("tests", 160),
+                      ("processes", 32), ("together", 2000 * 2 ** 20), ("most", 4)):
+        if abs(r[key] - want) > 0.01:
+            problems.append(f"{key} {r[key]}, expected {want}")
+    r = made_up(shards, 4, "--shards", FakeMachine(), 20, listing=0)
+    if abs(r["tail"] - 24) > 0.01 or abs(r["idle"] - 69) > 0.01:
+        problems.append(f"shards: tail {r['tail']}, idle {r['idle']}, expected 24 and 69")
+    # A container with 2.5 CPUs of a 64-CPU host, and 4 GB; then a host with no limit, between two readings.
+    real, platform, group = accounting._read, sys.platform, "/sys/fs/cgroup"
+    files = {"/proc/self/cgroup": "0::/\n", group + "/cgroup.controllers": "cpu memory\n", group + "/cpu.max": "250000 100000\n",
+             group + "/memory.max": "%d\n" % (4 * G), group + "/cpu.stat": "usage_usec 7000000\nuser_usec 1\n",
+             group + "/memory.events": "low 0\noom 1\noom_kill 3\n", group + "/memory.pressure": "some avg10=0.00 total=2500000\n"}
+    affinity = getattr(os, "sched_getaffinity", None)
+    try:
+        sys.platform, accounting._read = "linux", lambda path: files.get(path, "")
+        os.sched_getaffinity = lambda pid: set(range(64))
+        m = accounting.Machine()
+        if (m.cores, m.memory, m.cpu()[1:], m.stress()) != (2.5, 4 * G, (7.0, None), {"killed": 3, "stalled": 2.5}):
+            problems.append(f"a container's limits: {m.cores}, {m.memory}, {m.cpu()}, {m.stress()}")
+        # 64 CPUs, the first two busy 3/8 of the time and the others wholly: all of them, then four of them by an
+        # affinity mask (docker --cpuset-cpus), then those four with a cgroup v1 quota of three, whose use is not known.
+        hz = os.sysconf("SC_CLK_TCK")
+        before = "cpu 9 9 9 9 9 9 9 9 0 0\n" + "".join(f"cpu{n} 0 0 0 0 0 0 0 0 0 0\n" for n in range(64)) + "intr 5 5\n"
+        after = "cpu 9 9 9 9 9 9 9 9 0 0\n" + "".join(
+            f"cpu{n} {2 * hz} 0 {hz} {4 * hz} {hz} 0 0 0 5 5\n" if n < 2 else f"cpu{n} {8 * hz} 0 0 0 0 0 0 0 0 0\n"
+            for n in range(64)) + "intr 5 5\n"
+        quota = {"/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "300000\n", "/sys/fs/cgroup/cpu/cpu.cfs_period_us": "100000\n"}
+        for name, cpus, more, cores, want in (("a host", 64, {}, 64, 62.75), ("four CPUs of a host", 4, {}, 4, 2.75),
+                                              ("a cgroup v1 quota", 4, quota, 3, None)):
+            os.sched_getaffinity = lambda pid: set(range(cpus))
+            files = dict(more, **{"/proc/stat": before, "/proc/vmstat": "pswpin 1\npswpout 2\noom_kill 0\n"})
+            m = accounting.Machine()
+            a = m.cpu()
+            files["/proc/stat"] = after
+            busy = m.busy_cores((a[0] - 8,) + a[1:], m.cpu())
+            if m.cores != cores or (busy is None) != (want is None) or want and abs(busy - want) > 0.01:
+                problems.append(f"{name}: {m.cores} cores, {busy} busy, expected {cores} and {want}")
+            if m.stress() != {"swapped": 3 * os.sysconf("SC_PAGE_SIZE"), "host_killed": 0}:
+                problems.append(f"{name}: {m.stress()}")
+    finally:
+        sys.platform, accounting._read = platform, real
+        if affinity:
+            os.sched_getaffinity = affinity
+        else:
+            del os.sched_getaffinity
+    # An error in a hook reaches nobody but the report: here a machine that cannot be read, and a process that cannot
+    # be noted.
+    account = accounting.Account()
+    account.begin(0.0)
+    account.machine = None
+    account.ran(0.0, 1.0, None, False)
+    first = account.error or ""
+    if account.spawned(object()) or account.reaped(object(), None) or "in ran" not in first or account.error != first:
+        problems.append(f"errors in the hooks: {first!r}, then {account.error!r}")
+    return problems
+
+
 def main():
     ok = True
     only = sys.argv[1:]  # scenarios named on the command line run alone
+    if not only or "limits" in only:
+        problems = check_limits()
+        ok = not problems
+        print(("ok   limits" if ok else "FAIL limits: ") + "; ".join(problems))
+    if only == ["limits"]:
+        sys.exit(0 if ok else 1)
     items = [(sc, spec) for sc, spec in SCENARIOS.items() if not only or sc in only]
     workers = min(4, len(items), max(1, os.cpu_count() or 4))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
