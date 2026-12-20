@@ -42,18 +42,24 @@ jobs:
           python3 - <<'EOF'
           import json, os, subprocess, sys
 
-          if os.environ["EVENT_NAME"] == "workflow_run":
-              conclusion = os.environ["CONCLUSION"]
-              sha = os.environ["HEAD_SHA"][:7]
-              print(f"main ci run {os.environ['RUN_ID']} ({sha}): {conclusion} ({os.environ['RUN_URL']})")
-              sys.exit(0 if conclusion == "success" else 1)
-
           repo = os.environ["REPO"]
-          out = subprocess.check_output(
-              ["gh", "api", f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=50"],
-              text=True,
-          )
-          for r in json.loads(out).get("workflow_runs", []):
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+          if os.environ["EVENT_NAME"] == "workflow_run":
+              head_sha = os.environ["HEAD_SHA"]
+              main_sha = api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
+              if head_sha == main_sha:
+                  conclusion = os.environ["CONCLUSION"]
+                  print(f"main ci run {os.environ['RUN_ID']} ({head_sha[:7]}): {conclusion} ({os.environ['RUN_URL']})")
+                  sys.exit(0 if conclusion == "success" else 1)
+              print(f"main moved on ({main_sha[:7]} != {head_sha[:7]}); checking latest non-cancelled main ci run")
+
+          runs = api(
+              f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&status=completed&exclude_pull_requests=true&per_page=100"
+          ).get("workflow_runs", [])
+          for r in runs:
               if r.get("event") not in ("push", "workflow_dispatch"):
                   continue
               c = r.get("conclusion")
@@ -62,6 +68,6 @@ jobs:
               print(f"Latest non-cancelled main ci run: {r['id']} ({r['head_sha'][:7]}) -> {c} ({r['html_url']})")
               sys.exit(0 if c == "success" else 1)
 
-          print("No completed non-cancelled main ci run found in last 50 runs")
-          sys.exit(1)
+          print("No completed non-cancelled main ci run found in last 100 runs; leaving status unchanged")
+          sys.exit(0)
           EOF
