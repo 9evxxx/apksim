@@ -36,21 +36,20 @@ compatibility failures, and is a port of ART to macOS worth it? Partly, and not 
   will not translate or verify, reflection or class loading that differs from a device's) rather than the
   framework's or native code's, or when JVMTI tooling for app code becomes a goal.
 
-## Compatibility first (2026-12-19)
+## Compatibility first (updated 2026-12-20)
 
 The five things that buy the most compatibility without changing the VM, in order. The state is origin/main's on
-that day; each item's own section below has the detail.
+2026-12-20; each item's own section below has the detail.
 
 | | Item | State | What is left |
 |---|---|---|---|
-| 1 | **D1.** The runtime's libraries hide the app's | Shipped (#775): Guava, its annotation jars, the test-parameter injector and SnakeYAML are relocated | Bouncy Castle. ASM, ICU4J, Conscrypt, sqlite4java, `javax.inject` and the test API (JUnit, Hamcrest, the AndroidX test monitor) stay on the shared path, each for a reason written in translator-and-caches.md "The runtime's libraries" |
-| 2 | **D6.** Code loaded at run time | First version in pull request #964: `DexClassLoader`, `PathClassLoader`, `DelegateLastClassLoader` and `InMemoryDexClassLoader` load APKs, jars, `.dex` files and buffers | D6's list below: files added to the app's own loader by reflection, a class cache, library paths |
-| 3 | **C, D3.** Flutter and other native stacks | C1 shipped (#785): Flutter's system calls. The corpus's Flutter apps still stop at native EGL, which is reported at load | C2-C5, then D3 (Go) |
+| 1 | **D1.** The runtime's libraries hide the app's | Shipped (#775, #977): Guava, its annotation jars, the test-parameter injector, SnakeYAML and Bouncy Castle are relocated | Done. ASM, ICU4J, Conscrypt, sqlite4java, `javax.inject` and the test API (JUnit, Hamcrest, the AndroidX test monitor) stay on the shared path, each for a reason written in translator-and-caches.md "The runtime's libraries" |
+| 2 | **D6.** Code loaded at run time | Shipped (#964, #982): `DexClassLoader`, `PathClassLoader`, `DelegateLastClassLoader` and `InMemoryDexClassLoader`, reflective `pathList` patching on `Context.getClassLoader()`, class cache, plugin native libraries, system-loader isolation, DEX 041 containers, checksum check and `close()` freeing bytes | One corpus app that loads a plugin or dynamic feature at start (D5); `SomeClass.class.getClassLoader()` still has no `pathList`; hot-fixing a class already loaded on the same launch |
+| 3 | **C, D3.** Flutter and other native stacks | C1 shipped (#785): Flutter's system calls. D3 shipped (#983): Go libraries (WireGuard, syncup) run on arm64 (raw `svc #0` rewriting, per-thread TLS, `mincore` page-size fix, `setresuid`/`setresgid`) | C2-C5 (Flutter native EGL/GLES, `ANativeWindow`, `FlutterActivity`/`FlutterJNI`, Dart VM AOT guest, fixture & corpus) |
 | 4 | **F1.** A WebView | Not started. A provider package answers (#885), pages do not load | All of F1 |
-| 5 | **D5.** The corpus, run | Shipped (#780): every corpus app launched headless on a schedule, with a baseline CI compares against (#924) | More apps per stack, and a column for what kind each failure is (the VM's, the framework's, native code's): the number the ART question above waits for |
+| 5 | **D5.** The corpus, run | Shipped (#780, #924, #975): weekly headless launch run with baseline comparison and failure-kind classification (`vm`, `framework`, `native`, `other`) | More apps per stack (including a dynamic-loading app) |
 
-Also shipped since this plan was written: A2 (#783), D2 (#782), D4 (#777), E1 (#774), E2 (#781), E3 (#778), E4
-(#779).
+Also shipped since this plan was written: A1 (#776), A2 (#783), A3 (#773), A4 (#784, #793, #830, #921), B0 closed as no-go (#787), D2 (#782), D4 (#777), E1 (#774), E2 (#781), E3 (#778), E4 (#779), G1 (#978, state folder moved out of `~/.apksim`; separate Caches split left as optional follow-up), G2 (#979, `--engine droidsim`).
 
 ## What was measured
 
@@ -230,27 +229,19 @@ setup are the suspects, unconfirmed). Lower priority than C.
 `DelegateLastClassLoader` or `InMemoryDexClassLoader` was `ClassNotFoundException`. libcore's loaders ran as they
 are, but `dalvik.system.DexFile`'s natives, where ART opens a file and defines a class, were not implemented. Plugin
 frameworks, hot-fix libraries, dexmaker's generated classes and SDKs that download their code all end there.
-- First version (pull request #964): `DexLoading` implements the natives. A file or buffer is read and checked, and
+- First version (#964, merged): `DexLoading` implements the natives. A file or buffer is read and checked, and
   a class is translated when its loader first asks and defined in that loader, so class identity, statics and
   parent delegation per loader are the JVM's own. `DelegateLastClassLoader`'s order, Java resources of a loaded
   archive, `DexFile.entries()`, and Android 14's refusal of a writable file. The fixture is a `plugin` module of the
   test app whose APK the test APK carries: 18 device tests, 13 of the first 14 failing before, those 14 passing on
   an API 37 emulator.
-- Left, in the order apps are expected to need them:
-  1. **Files added to the app's own loader by reflection** (Play Core's SplitCompat, hot-fix frameworks that patch
-     `pathList`, old MultiDex): the app's classes come from `AppClasses` on the JVM's application loader, which has
-     no `DexPathList`. Give `Context.getClassLoader()` a `pathList` that such code can read and extend, and have
-     `AppClasses` look in what was added. A fixture that installs a patch DEX this way fails first.
-  2. **A class cache for loaded files**, keyed by the DEX file's checksum as `ClassCache` keys an APK's: today each
-     launch translates again what it loads. Budget: a second launch of the fixture loads its plugin without
-     translating; nothing added to a launch that loads no code.
-  3. **Native libraries on a loader's library path** (`librarySearchPath`, `findLibrary`): `System.loadLibrary`
-     from loaded code looks only in the app's APK.
-  4. A loader whose parent is the system class loader sees the app's classes, which a device's boot loader would
-     not show; through an app-reaching parent a plugin's own copy of an unrelocated runtime library (D1's list) is
-     still the runtime's.
-  5. DEX containers (format 41), the checksum and ART's verifier at open, a `close()` that frees the file's bytes.
-- Then the corpus (D5): one app that loads a plugin or a dynamic feature at start, so the launch run covers it.
+- Second version (#982, merged): all five follow-up items below landed (32 tests in `DexLoadingTest` plus `scripts/dex-cache-check.sh` in CI):
+  1. **Files added to the app's own loader by reflection** (`Context.getClassLoader()` is a `PathClassLoader` with a patchable `pathList`, `AppClasses` serves added elements and `ReplacedClasses` protects hot-fixed classes and their subclasses on later launches).
+  2. **A class cache for loaded files** (first launch translates, second launch translates 0 classes; zero overhead when no code is loaded).
+  3. **Native libraries on a loader's library path** (`librarySearchPath`, `findLibrary`, `System.load(path)`, inside-APK `.so` entries).
+  4. **System-loader parent isolation** (`ClassLoader.getSystemClassLoader()` no longer exposes app classes).
+  5. **DEX containers (format 41)**, Adler-32 checksum & version checks, and `close()` freeing off-heap bytes when unused.
+- Left: one corpus app that loads a plugin or a dynamic feature at start (D5), and `SomeClass.class.getClassLoader()` still being the JVM loader (no `pathList`).
 
 **D5. The corpus, run. Sonnet 5.5. 1 week.** `corpus.py` reads APKs without running them. Add a launch run: each
 app headless for 15 s, recording first frame or the failure's first line, in `corpus.yml` weekly, with the table in
