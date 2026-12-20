@@ -137,12 +137,18 @@ Read [system design](https://apksim.dev/latest/system-design/) and [how it was b
 
 ## Limitations
 
+[App compatibility dashboard](https://apksim.dev/compatibility/) · Weekly Linux arm64 launch results for pinned public APKs.
+
 Use a real device for release verification. Check the [compatibility guide](https://apksim.dev/latest/limitations/) before relying on device-specific behavior.
 
 - All apps run on Android 17. Play Services are absent, and apksim simulates the camera and sensors. Flutter apps are currently unsupported.
 - Each app has [one process](https://apksim.dev/latest/limitations/#one-process-per-app). Activities, services and receivers share statics and native libraries even when declared with `android:process`. Providers declared in a separate process are skipped.
 - Native libraries must match the host ABI. On Apple Silicon, use `arm64-v8a` and generally 16 KB page alignment.
 - Split APKs can run from a `.apks`, `.xapk` or `.apkm` archive or a folder of APKs. Isolated splits and on-demand delivery are unsupported.
+
+## Contributing
+
+[Pick an app journey, report a difference or contribute a fix](CONTRIBUTING.md). A repeatable example helps even without a source build.
 
 ## Building from source
 
