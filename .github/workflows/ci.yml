@@ -145,6 +145,7 @@ jobs:
             testapks/composeapp/app/build-t28/outputs/apk
             testapks/composeapp/uiserver/build/outputs/apk
             testapks/composeapp/peer/build/outputs/apk
+            testapks/composeapp/webrtc/build/outputs/apk
           retention-days: 1
       - uses: docker/setup-buildx-action@v3
         with:
@@ -226,6 +227,7 @@ jobs:
           SMOKE_PARTS: ${{ fromJSON('{"app":"app","serve":"serve","device-replay":"device replay","crawl":"crawl"}')[matrix.leg] }}
           SMOKE_MINIFIED: required  # the app leg's ui-inspect-check --minified: the build job's :app:assembleMinified
           GAPS_CHECK: strict  # the app leg: a framework native nobody answers, neither in the baseline nor a known open gap
+          SMOKE_WEBRTC: required  # the app leg's webrtc-check.py: linux-build's :webrtc:assembleDebug
         run: |
           # The runner's Android SDK has adb, for the adb device check (adb-check.py).
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
@@ -316,6 +318,20 @@ jobs:
               --xml tests/junit-badlistener.xml -e class dev.apksim.composeapp.RunnerListenersTest \
               -e listener does.not.Exist || status=$?
             test "$status" = 1
+            # What a plain run skips: runtime permissions granted at install (--grant-permissions), and leaks of the
+            # app's own code counted across tests (systemLimits=strict), which must still refuse nothing the Application
+            # registered.
+            p=dev.apksim.composeapp
+            python3 scripts/instrument.py --apksim "$INST" app.apk test.apk \
+              --xml tests/junit-granted.xml --grant-permissions -e permissions grant -e limits strict \
+              -e class $p.InstallPermissionsTest,$p.LeakedCallbacksTest,$p.LeakedAppCallbacksTest,$p.ApplicationCallbacksTest,$p.ApplicationCallbacksInATestTest \
+              -- --jvm -Dapksim.systemLimits=strict
+            # Both must have run (an assumption would skip them silently).
+            python3 -c "
+          import xml.etree.ElementTree as ET
+          ran = {t.get('name') for t in ET.parse('tests/junit-granted.xml').iter('testcase')
+                 if t.find('skipped') is None and t.get('classname', '').rsplit('.', 1)[-1] in ('InstallPermissionsTest', 'LeakedAppCallbacksTest')}
+          assert {'runtimePermissionsAreWithAGrantingInstall', 't3_theThirdIsRefused'} <= ran, ran"
             # Target 28
             python3 scripts/instrument.py --apksim "docker run --rm -v $PWD/tests28:/work apksim:ci" app.apk test.apk \
               --xml tests28/junit.xml -e expectTarget 28 \
@@ -438,7 +454,7 @@ jobs:
           lane3 > "$LOGS/lane3.log" 2>&1 & p3=$!
           rc=0
           wait "$p1" || rc=1
-          echo "=== Lane 1 (listeners, target28, probe, network) ===" && cat "$LOGS/lane1.log"
+          echo "=== Lane 1 (listeners, granted and strict, target28, probe, network) ===" && cat "$LOGS/lane1.log"
           wait "$p2" || rc=1
           echo "=== Lane 2 (uia-engine, start-activities) ===" && cat "$LOGS/lane2.log"
           wait "$p3" || rc=1
@@ -687,6 +703,7 @@ jobs:
         env:
           SMOKE_PARTS: ${{ fromJSON('{"app":"app","serve-tests":"serve","device-replay":"device replay","crawl":"crawl"}')[matrix.leg] }}
           GAPS_CHECK: strict  # as the x86_64 app leg
+          SMOKE_WEBRTC: required
         run: scripts/ci-smoke.sh apksim:ci testapks/composeapp/app/build/outputs/apk/debug/app-debug.apk smoke
       - name: Test run (androidTest suite, GLES on Mesa, 2 shards)
         if: matrix.leg == 'serve-tests'

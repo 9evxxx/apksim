@@ -6,7 +6,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 ## Video
 WebRTC (libwebrtc in the APK) works end to end: `bionic_net.c` translates sockets and emulates the netlink
 interface dump; `HostNetworks` shows the host's interfaces to ConnectivityManager (libwebrtc ignores unnamed ones);
-`SimVideoDecoderFactory` adds H.264 on VideoToolbox (`VtH264Decoder`, `native/videotoolbox.m`); `SimEglRenderer`
+`SimVideoDecoderFactory` adds H.264 (`VtH264Decoder`: VideoToolbox, `native/videotoolbox.m`; on Linux libavcodec, below); `SimEglRenderer`
 draws frames without GL into TextureViews via `ShadowSimTextureView` and `VideoSurfaces`. The translator substitutes
 these for `DefaultVideoDecoderFactory` and `EglRenderer` (`MethodTranslator.SUBSTITUTES`). `runtime/stubs/` holds
 compile-only org.webrtc signatures: never give a stub field an initializer, javac inlines constants. Code that runs
@@ -81,7 +81,7 @@ at 15, 5 and 0 of 15, muted and unmuted. `--jvm -Dapksim.mute=true` keeps the ti
 and plays silence; `--audio off` turns sound and the audio decoders off (`--audio mute`, `--jvm -Dapksim.mute=true` and
 `-Dapksim.audio=false` still work). `--video blank|off` and `video on|blank`: see "Per-instance costs". Bitmaps here are BGRA in memory (Skia's macOS order),
 not Android's RGBA: write pixels in `VtH264Decoder.BITMAP_BGRA` order.
-The framework `MediaPlayer` in running instances (`ShadowSimMediaPlayer`, issue 488): a data source nobody registered
+The framework `MediaPlayer` (`ShadowSimMediaPlayer`, issue 488): a data source nobody registered
 with Robolectric's addMediaInfo() (path, Uri, fd + offset + length, AssetFileDescriptor, MediaDataSource) gets the
 duration its container gives (`MediaProbe`: WAV, MP3 by Xing/Info less the LAME delay and padding or by CBR, ADTS
 frames, MP4/M4A mvhd, Ogg Vorbis/Opus, FLAC; else 1 s, as for http(s) and a MediaDataSource, whose reader is never
@@ -89,11 +89,29 @@ called) and plays silently, so onPrepared and onCompletion come on time; Robolec
 with dataSource" and the app died. A local file that cannot be opened throws FileNotFoundException, as on a device.
 Sources this class registered are probed again at each call (Robolectric's keys are coarse), one registered by anyone
 else is left alone. The probe reads the app's descriptor in place, never closes it, and clears an interrupt flag for
-the read (an interrupted channel read would close the app's descriptor). No sound yet; test runs keep Robolectric's
-strict shadow; SoundPool is still Robolectric's. A `VideoView` runs its own code over it (issue 898), so a video is
-prepared, reports its position and completes on time, with no picture and no sound (`scripts/replaced-class-check.sh`).
-`apksim://mediaplayer?src=NAME` (`ci-smoke.sh`),
-`scripts/check-media-probe.sh` (CI, `MediaProbeCheck`).
+the read (an interrupted channel read would close the app's descriptor). A movie's `getVideoWidth`/`Height` come from
+its container once prepared, turned as it says. No sound and no picture. A `VideoView` runs its own code over it (issue
+898), so a video is prepared, reports its position and completes on time (`scripts/replaced-class-check.sh`).
+In test runs a local source the probe can read (a file, a content Uri of MediaStore or the app's own provider) plays the same way; one it cannot (http, a
+MediaDataSource, garbage) stays Robolectric's error, and `addMediaInfo`/`addException` still win; SoundPool is still
+Robolectric's. `apksim://mediaplayer?src=NAME` (`ci-smoke.sh`), `scripts/check-media-probe.sh` (CI, `MediaProbeCheck`).
+The framework's own reading and writing of movies: `MediaExtractor` (`ShadowSimMediaExtractor`), `MediaMuxer`
+(`ShadowSimMediaMuxer`) and `MediaMetadataRetriever` (`ShadowSimMediaMetadataRetriever`), in test runs and running
+instances. Robolectric's are props: an extractor with no tracks but those a test adds, a muxer that writes the bare
+samples one after another (no player opens the file), a retriever that knows what a test told it. An app that remuxes
+what it downloaded (fragments into a plain MP4) saved a file nothing could play. Now `Mp4` reads the ISO family (MP4,
+M4A, MOV, 3GP; whole and fragmented, `sidx`/`mehd` durations, edit lists, rotation, iTunes tags) and `Mp4Writer` writes
+MP4 and 3GP (H.264, HEVC, MPEG-4 video, AAC; B-frames by `ctts` and an edit list, orientation hint, location; `moov`
+at the end). Samples come out of the extractor with start codes and `csd-*` buffers, in decoding order, as from a
+device. Frames of `getFrameAtTime`/`getScaledFrameAtTime`/`getFrameAtIndex` are decoded from the key frame before by
+the decoder MediaCodec uses (`Frames`), so one the platform has no decoder for is null. Any source is opened again by
+its descriptor's path (`MediaInput`, `Descriptors`): the app may close its own right after `setDataSource`, as on a
+device. What a test registers (`ShadowMediaExtractor.addTrack`, `ShadowMediaMetadataRetriever.addMetadata`/`addFrame`)
+answers for its source as before. Not done: other containers (an extractor finds no tracks in WebM, MP3, Ogg, MPEG-TS,
+a muxer keeps Robolectric's bare samples for WebM, Ogg and HEIF, and for AMR, H.263, AV1 and Opus tracks in an MP4;
+stderr says so once), http sources, encrypted samples,
+`getImageAtIndex`, embedded pictures. `MediaFilesTest` in the suite (tracks, samples, a round trip through the muxer, a
+frame); MediaStore's columns and thumbnails use the same code (`MediaFacts`; storage-and-device.md).
 On Linux (issue 229) the video decoder is libavcodec (FFmpeg 7.1.5, only the decoders in the Dockerfile's
 `VIDEO_DECODERS` and swscale: H.264 alone by default, so the published image lists no HEVC decoder and logs one line
 saying so; `--build-arg VIDEO_DECODERS=h264,hevc` adds it, and `VideoToolbox.hevcAvailable()` finds it by opening one;
@@ -106,9 +124,16 @@ depth 0, counts pictures still inside the decoder in `held()` so an input buffer
 of stream and resets on flush (`nativeReset`). Every such branch is behind that flag: the Mac path is as before. One
 decoding thread (frame threads would add pictures of delay the 4 reserved buffers cannot carry); 1080p60 plays at 60
 with no drops in both images (docs/linux-docker.md "Video" has the numbers). `selftest`'s order check there is that
-every pts leaves once (it labels inputs in decode order). libwebrtc's H.264 stays Mac-only
-(`VideoToolbox.webrtcAvailable()`), and Linux has AAC/MP3 decoders (libavcodec, docs/linux-docker.md "Audio") but no audio output. The build stage runs
-`native/linux/avdecoder_check.c` on `testapks/media-fixture/clip.h264` (B-frames, pts, size, colours, a reset; `.h265`
+every pts leaves once (it labels inputs in decode order). Linux has AAC/MP3 decoders (libavcodec, docs/linux-docker.md "Audio") but no audio output.
+libwebrtc's H.264 on Linux is the same library: `VtH264Decoder` sends each access unit with its capture time as the pts
+and delivers every finished picture under the time it came back with, as limited-range I420 (`nativePictureToI420`: a
+copy, or swscale for the full range many cameras send). Without B-frames a picture comes out of the call that sent it;
+with them libwebrtc drops those that arrive out of capture order (two B-frames: ~9 of 25 a second drawn, the picture
+right). `SimEglRenderer` converts with `i420ToRgba`, which Linux also lacked, so no codec's frames could be drawn there.
+`native/linux/avdecoder_linux.c` keeps up to 8 idle scalers, one taken per conversion, so streams of different sizes
+neither wait for each other nor rebuild theirs. Checked by `scripts/webrtc-check.py` on `testapks/composeapp/webrtc`
+(test-app.md), in ci-smoke's app leg. The build stage runs
+`native/linux/avdecoder_check.c` on `testapks/media-fixture/clip.h264` (B-frames, pts, size, colours, the I420 conversions, a reset; `.h265`
 too when HEVC is built, else it checks HEVC does not open).
 Control commands: `video` (decoded/drawn counts, surfaces, `codecsConfigured` (all video codecs so far), each view's own `pictures=N` and `no codec attached` until a codec (configured with it or moved to it) or a publisher reaches it; MediaCodec counters with decode/draw ms, the video decoders
 MediaCodecList lists (`listed`), and each live

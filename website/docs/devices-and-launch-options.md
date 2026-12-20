@@ -209,7 +209,7 @@ at all. The app runs and renders the same in each; click the Dock icon to bring 
 
 | Option | Effect |
 |---|---|
-| `--permissions ask\|grant\|deny` | Runtime permission prompts; `grant` is like `adb install -g` |
+| `--permissions ask\|grant\|deny` | Runtime permission prompts; `grant` is like `adb install -g`, in test runs too (`instrument.py --grant-permissions`) |
 | `--biometrics enrolled\|auto` | Start with a fingerprint enrolled (`auto` also answers every `BiometricPrompt` with a match, for headless walks and tests) |
 | `--soft-keyboard` | Draw a soft keyboard for text fields, with real IME insets |
 | `--status-bar on\|off`, `--nav-bar gesture\|buttons\|off` | Whether the device has a status bar and a navigation bar, gestures (a 24 dp bar with a handle) or three buttons (a 48 dp bar with Back, Home and Recents, which take the touches on it) (default: phone, foldable and tablet have both, with gestures; desktop and TV neither). A bar that is off is not drawn and gives the app no inset |
@@ -223,6 +223,11 @@ at all. The app runs and renders the same in each; click the Dock icon to bring 
 **`--sdcard-file`** is for apps that read a config file once in `Application.onCreate`. It replaces any file the
 slot had. `VALUE` is `text:TEXT` or base64, never a host file, with at most 64 KB a file and 72 KB in all. It is
 allowed in `serve` catalog lines and URL adds, and in beam.
+
+**MediaStore** lists what is in `/sdcard`, outside `Android/`: what the app saved or wrote itself, and files put there
+with `--sdcard-file` or `adb push`. Those count as another app's, as on a device: the app sees the images, videos and
+sounds among them once it holds `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO` or `READ_MEDIA_AUDIO` (`READ_EXTERNAL_STORAGE`
+below a target SDK of 33), and other files only with all-files access.
 
 **`--data-file`** is for apps that read their startup configuration from their own data, such as a debug build that
 picks its backend from a `SharedPreferences` file in `Application.onCreate`:
@@ -336,6 +341,7 @@ rate. It is the biggest saving for many headless instances: the test app's Shade
 
 | Option | Effect |
 |---|---|
+| `--record-profile FILE` | Write a [Baseline Profile](baseline-profile.md) of what this run of the app executes, for the Android Gradle plugin; `--record-startup-profile FILE` the start's rules alone, `--profile-hot N` how many calls make a method hot (1000) |
 | `--rec all\|CHANNEL,...` | The flight recorder: keep the last 2 minutes of input, logcat, network, SQLite calls and the screen |
 
 **`--rec`** takes `all` or a list of channels, and `--rec-window SECONDS` sets how much is kept. The recording

@@ -33,6 +33,7 @@ final class InstallState {
     else HostNetworks.arm(app);
     standInBrowser(app);  // before the providers: AndroidX Startup initializers may look for a browser
     standInWebView(app);  // and for the WebView's version (crash reporters, device info)
+    MediaStoreProvider.install(app);  // a system provider: there before the app's own start
     installProviders(app);
   }
 
@@ -92,6 +93,7 @@ final class InstallState {
     // Replaces org.robolectric.Shadows.shadowOf(app) so waiting standbys do not eagerly initialize Shadows.<clinit>.
     ((org.robolectric.shadows.ShadowApplication) org.robolectric.shadow.api.Shadow.extract(app))
         .grantPermissions("android.permission.INTERNET");
+    MediaStoreProvider.install(app);  // attaching a provider starts AppOpsManager (~9 ms); reset before the launch
     standInWebView(app);  // loads ShadowWebView and the addPackage path before the hand-off; reset before the launch
   }
 
@@ -231,20 +233,44 @@ final class InstallState {
    * framework's permissions, so their levels come from the framework's own manifest (frameworkProtection).
    */
   private static void grantInstallPermissions(Application app) {
-    android.content.pm.PackageManager pm = app.getPackageManager();
-    boolean all = "grant".equals(System.getProperty("apksim.permissions"));
-    String[] requested;
-    try {
-      requested = pm.getPackageInfo(app.getPackageName(), android.content.pm.PackageManager.GET_PERMISSIONS).requestedPermissions;
-    } catch (android.content.pm.PackageManager.NameNotFoundException e) {
-      return;
-    }
-    if (requested == null) return;
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(granted(app, "grant".equals(System.getProperty("apksim.permissions"))).toArray(new String[0]));
+  }
+
+  /** The permissions the app asks for that an install grants: the normal ones, and with [runtime] (`adb install -g`) the runtime ones. */
+  static java.util.List<String> granted(Application app, boolean runtime) {
     java.util.List<String> grant = new java.util.ArrayList<>();
-    for (String p : requested) {
-      if (eligible(pm, app.getPackageName(), p, all)) grant.add(p);
+    for (String p : requested(app)) {
+      if (eligible(app.getPackageManager(), app.getPackageName(), p, runtime)) grant.add(p);
     }
-    org.robolectric.Shadows.shadowOf(app).grantPermissions(grant.toArray(new String[0]));
+    return grant;
+  }
+
+  private static java.util.List<String> requested(android.content.Context context) {
+    try {
+      String[] r = context.getPackageManager().getPackageInfo(context.getPackageName(), android.content.pm.PackageManager.GET_PERMISSIONS)
+          .requestedPermissions;
+      return r == null ? java.util.List.of() : java.util.List.of(r);
+    } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+      return java.util.List.of();
+    }
+  }
+
+  /** What a permission request gets with no dialog shown (ShadowSimActivity.requestPermissions), or null when one would be. */
+  static int[] answerWithoutDialog(android.app.Activity a, String[] permissions) {
+    java.util.List<String> requested = requested(a);
+    boolean deny = "deny".equals(System.getProperty("apksim.permissions"));
+    int[] results = new int[permissions.length];
+    for (int i = 0; i < permissions.length; i++) {
+      String p = permissions[i];
+      if (p != null && a.checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        results[i] = android.content.pm.PackageManager.PERMISSION_GRANTED;
+      } else if (p == null || deny || !requested.contains(p)) {
+        results[i] = android.content.pm.PackageManager.PERMISSION_DENIED;
+      } else {
+        return null;
+      }
+    }
+    return results;
   }
 
   /** Whether installing grants [permission] (with [runtime]: --permissions grant, runtime ones as well). */

@@ -17,7 +17,7 @@ cp "$APK" "$OUT/app.apk"
 drive() { python3 "$ROOT/scripts/drive.py" "$PORT" "$@"; }
 # SMOKE_PARTS (space-separated; default all) runs only some parts, as CI's parallel legs do: app (one instance driven
 # over the control channel, the adb device, --activity, the camera, crashes and exits), device (network, data slot, APK
-# cache, standby pool and spawn race, memory pressure), replay (replay, bisect, journeys, coverage, screenshot tests), crawl
+# cache, standby pool and spawn race, memory pressure), replay (replay, bisect, journeys, coverage, Baseline Profiles, screenshot tests), crawl
 # and serve (with its standby at --max and a read-only cache folder).
 part() { [[ " ${SMOKE_PARTS:-all} " == *" all "* || " ${SMOKE_PARTS:-all} " == *" $1 "* ]]; }
 
@@ -619,7 +619,7 @@ cp "$ROOT/testapks/media-fixture/clip.h264" "$ROOT/testapks/media-fixture/clip.h
 python3 "$ROOT/scripts/video-check.py" "$PORT" --clips /work ${VIDEO_CHECK_ARGS:-} | tee "$OUT/video-check.log"
 drive 'tap 130 1690' 'wait 500' >/dev/null
 if [[ -n "$UISERVER" ]]; then
-  python3 "$ROOT/scripts/adb-check.py" "localhost:$ADB_PORT" "$UISERVER"
+  python3 "$ROOT/scripts/adb-check.py" "localhost:$ADB_PORT" "$UISERVER" "$APK"
   adb disconnect "localhost:$ADB_PORT" >/dev/null 2>&1 || true
 fi
 # Wait for the short sibling app lanes (aux and crashes) before running timing-sensitive input, stream and drag checks
@@ -778,6 +778,27 @@ docker rm -f "$CAM_NAME" >/dev/null 2>&1 || true
 trap '' EXIT
 echo "Camera: $analysed, $previews"
 [[ -n "$analysed" && "$previews" =~ previews\ [1-9] ]] || { echo "CameraX got no frames from --camera fake" >&2; exit 1; }
+
+# H.264 over WebRTC (scripts/webrtc-check.py): an app with libwebrtc (the test app project's webrtc module) receives a
+# stream from a peer connection of its own, decoded by libavcodec behind DefaultVideoDecoderFactory, and its pixels are right.
+WEBRTC_APK="$(dirname "$APK")/../../../../../webrtc/build/outputs/apk/debug/webrtc-debug.apk"
+if [[ -f "$WEBRTC_APK" ]]; then
+  RTC_PORT=7410 RTC_NAME=$NAME-webrtc
+  cp "$WEBRTC_APK" "$OUT/webrtc.apk"
+  trap 'docker logs "$RTC_NAME" > "$OUT/webrtc.log" 2>&1 || true
+    docker rm -f "$RTC_NAME" >/dev/null 2>&1 || true' EXIT
+  docker run -d --name "$RTC_NAME" --platform "$PLATFORM" -p "127.0.0.1:$RTC_PORT:$RTC_PORT" -v "$OUT:/work" "$IMAGE" \
+    --control "$RTC_PORT" --control-bind 0.0.0.0 webrtc.apk >/dev/null
+  for _ in $(seq 1 120); do python3 "$ROOT/scripts/drive.py" "$RTC_PORT" ping 2>/dev/null | grep -q pong && break; sleep 1; done
+  python3 "$ROOT/scripts/webrtc-check.py" "$RTC_PORT" --shots /work "$OUT" | tee "$OUT/webrtc-check.log"
+  docker logs "$RTC_NAME" > "$OUT/webrtc.log" 2>&1 || true
+  docker rm -f "$RTC_NAME" >/dev/null 2>&1 || true
+  trap '' EXIT
+elif [[ "${SMOKE_WEBRTC:-}" == required ]]; then  # ci.yml's legs: a lost artifact path must not pass as "skipped"
+  echo "no $WEBRTC_APK: linux-build builds it (:webrtc:assembleDebug) and the testapp artifact carries it" >&2; exit 1
+else
+  echo "webrtc-check: skipped (no $WEBRTC_APK: gradlew :webrtc:assembleDebug builds it)"
+fi
 }
 
 app_crashes_and_exits() {
@@ -911,6 +932,8 @@ fi  # device
 if part replay; then
 replay_lane_main() {
   REPLAYCHECK_PORT=7495 python3 "$ROOT/scripts/replay-check.py" "$APK" "$OUT/replay" --image "$IMAGE"  # docs/replay.md
+  # A Baseline Profile recorded from a run: its rules against the APK's DEX files, the start's end, restarts (docs/baseline-profile.md).
+  PROFILECHECK_PORT=7498 python3 "$ROOT/scripts/baseline-profile-check.py" "$APK" "$OUT/profile" --image "$IMAGE"
 }
 replay_lane_journey_cov() {
   JOURNEYCHECK_PORT=7497 python3 "$ROOT/scripts/journey-check.py" "$APK" "$OUT/journey" --image "$IMAGE"  # docs/replay.md
