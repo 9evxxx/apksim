@@ -15,6 +15,43 @@ test app, the owner's app (a large debug build) and seven of `scripts/corpus.jso
   the rules there).
 - The other gaps get fixed (tracks D, E, F).
 
+**ART, looked at again (2026-12-19).** The question came back: droidsim runs real ART, so does it have fewer
+compatibility failures, and is a port of ART to macOS worth it? Partly, and not now.
+- What ART gives without work is the VM: any DEX file loads, at run time too, and verification, reflection, class
+  loading order and JNI are a device's. Here each of those is the translator's or a shadow's, and a gap in one shows
+  as a failure (D6 was one: every class of a `DexClassLoader` was not found).
+- What was measured failing is mostly elsewhere. Of the three apps that failed here, one was the class path (D1),
+  one Flutter's native side (C) and one a Go library's system calls (D3). droidsim failed the last two as well, and
+  the owner's app besides, in its framework's code. ART does not supply a framework, native EGL or a WebView: those
+  are the same work on either VM.
+- The port is large. Apple Silicon gives a process no memory below 4 GB (checked on macOS 26.1: fixed mappings
+  there fail with ENOMEM, and a binary linked with a small page zero is killed at exec), ART keeps heap references
+  as 32-bit addresses, AOSP's ART build has macOS turned off, and the one public port (`tiann/art-darwin`) is an
+  interpreter-only Android 13 ART. Generated code then needs macOS's rules for writable and executable pages. And
+  the framework on ART is a second project of the same size: Robolectric's jar is built for a JVM.
+- What it would cost the product: the 0.22 s warm launch (a pre-booted HotSpot standby and its AOT cache), the
+  footprints in "What was measured", and the ~4,100 device tests that pass today all rest on HotSpot.
+- So: the five items of "Compatibility first" below, in that order, then droidsim as the backup engine (G2) for
+  what is left. Look again when D5's launch run shows a steady share of failures that are the VM's (a class that
+  will not translate or verify, reflection or class loading that differs from a device's) rather than the
+  framework's or native code's, or when JVMTI tooling for app code becomes a goal.
+
+## Compatibility first (2026-12-19)
+
+The five things that buy the most compatibility without changing the VM, in order. The state is origin/main's on
+that day; each item's own section below has the detail.
+
+| | Item | State | What is left |
+|---|---|---|---|
+| 1 | **D1.** The runtime's libraries hide the app's | Shipped (#775): Guava, its annotation jars, the test-parameter injector and SnakeYAML are relocated | Bouncy Castle. ASM, ICU4J, Conscrypt, sqlite4java, `javax.inject` and the test API (JUnit, Hamcrest, the AndroidX test monitor) stay on the shared path, each for a reason written in translator-and-caches.md "The runtime's libraries" |
+| 2 | **D6.** Code loaded at run time | First version in pull request #964: `DexClassLoader`, `PathClassLoader`, `DelegateLastClassLoader` and `InMemoryDexClassLoader` load APKs, jars, `.dex` files and buffers | D6's list below: files added to the app's own loader by reflection, a class cache, library paths |
+| 3 | **C, D3.** Flutter and other native stacks | C1 shipped (#785): Flutter's system calls. The corpus's Flutter apps still stop at native EGL, which is reported at load | C2-C5, then D3 (Go) |
+| 4 | **F1.** A WebView | Not started. A provider package answers (#885), pages do not load | All of F1 |
+| 5 | **D5.** The corpus, run | Shipped (#780): every corpus app launched headless on a schedule, with a baseline CI compares against (#924) | More apps per stack, and a column for what kind each failure is (the VM's, the framework's, native code's): the number the ART question above waits for |
+
+Also shipped since this plan was written: A2 (#783), D2 (#782), D4 (#777), E1 (#774), E2 (#781), E3 (#778), E4
+(#779).
+
 ## What was measured
 
 The Mac's load average was 25-40 throughout (other sessions' builds), so the launch figures are a loaded machine's.
@@ -46,7 +83,7 @@ Each task names the model for the session that builds it. The rule behind the na
 | Model | Gets | Why |
 |---|---|---|
 | **Fable 5.2** | Work with no known answer: a mechanism to find, native code, a design that later tasks build on (A1, A2, B0-B2, C2-C4, F1) | A wrong guess here costs the most (CLAUDE.md: two guesses once broke hundreds of tests) |
-| **Opus 5.5** | Large changes whose shape is known (B3, C1, D1-D3, G2, memory work in A4) | Needs care across the translator, loader and caches, not discovery |
+| **Opus 5.5** | Large changes whose shape is known (B3, C1, D1-D3, D6, G2, memory work in A4) | Needs care across the translator, loader and caches, not discovery |
 | **Sonnet 5.5** | Specified features with a clear test (A3, D4, D5, E1-E4, G1), and the review of every pull request as today | The spec below is the hard part |
 | **Haiku 5.5** | Docs, site pages, bookkeeping rows, merges, PR text | Mechanical |
 
@@ -188,6 +225,33 @@ setup are the suspects, unconfirmed). Lower priority than C.
 **D4. Small gaps. Sonnet 5.5. 2 days.** `VMRuntime.setHiddenApiExemptions` (the `gaps` line in the Media3 run); the
 `setpriority` failure Flutter logs.
 
+**D6. Code loaded at run time. Opus 5.5. 1 week for the first version, 1-2 weeks for what is left.** Found
+2026-12-19, by a fixture rather than an app: a class from `DexClassLoader`, `PathClassLoader`,
+`DelegateLastClassLoader` or `InMemoryDexClassLoader` was `ClassNotFoundException`. libcore's loaders ran as they
+are, but `dalvik.system.DexFile`'s natives, where ART opens a file and defines a class, were not implemented. Plugin
+frameworks, hot-fix libraries, dexmaker's generated classes and SDKs that download their code all end there.
+- First version (pull request #964): `DexLoading` implements the natives. A file or buffer is read and checked, and
+  a class is translated when its loader first asks and defined in that loader, so class identity, statics and
+  parent delegation per loader are the JVM's own. `DelegateLastClassLoader`'s order, Java resources of a loaded
+  archive, `DexFile.entries()`, and Android 14's refusal of a writable file. The fixture is a `plugin` module of the
+  test app whose APK the test APK carries: 18 device tests, 13 of the first 14 failing before, those 14 passing on
+  an API 37 emulator.
+- Left, in the order apps are expected to need them:
+  1. **Files added to the app's own loader by reflection** (Play Core's SplitCompat, hot-fix frameworks that patch
+     `pathList`, old MultiDex): the app's classes come from `AppClasses` on the JVM's application loader, which has
+     no `DexPathList`. Give `Context.getClassLoader()` a `pathList` that such code can read and extend, and have
+     `AppClasses` look in what was added. A fixture that installs a patch DEX this way fails first.
+  2. **A class cache for loaded files**, keyed by the DEX file's checksum as `ClassCache` keys an APK's: today each
+     launch translates again what it loads. Budget: a second launch of the fixture loads its plugin without
+     translating; nothing added to a launch that loads no code.
+  3. **Native libraries on a loader's library path** (`librarySearchPath`, `findLibrary`): `System.loadLibrary`
+     from loaded code looks only in the app's APK.
+  4. A loader whose parent is the system class loader sees the app's classes, which a device's boot loader would
+     not show; through an app-reaching parent a plugin's own copy of an unrelocated runtime library (D1's list) is
+     still the runtime's.
+  5. DEX containers (format 41), the checksum and ART's verifier at open, a `close()` that frees the file's bytes.
+- Then the corpus (D5): one app that loads a plugin or a dynamic feature at start, so the launch run covers it.
+
 **D5. The corpus, run. Sonnet 5.5. 1 week.** `corpus.py` reads APKs without running them. Add a launch run: each
 app headless for 15 s, recording first frame or the failure's first line, in `corpus.yml` weekly, with the table in
 corpus.md. Add apps for the stacks missing from this plan's findings (three Flutter, one React Native that runs,
@@ -267,6 +331,9 @@ by itself (other data, other timings, a download). Not in the first version: `--
 
 ## Order
 
+Within compatibility work the order is "Compatibility first" above: D1's rest, D6, C with D3, F1, D5's failure
+kinds. The steps below are the whole plan's, as first written.
+
 1. **Now, in parallel:** A1 (Fable), D1 (Opus), C1 (Opus), E1 and G1 (Sonnet), A3 (Sonnet).
 2. **Next:** A2 (Fable), B0 (Fable), D2 (Opus), A4 (Opus), E2-E4 and D4-D5 (Sonnet).
 3. **After B0 says go:** B1, B2 (Fable), then C2-C4 and F1 on B1's surface (Fable), B3 and G2 (Opus), C5 (Sonnet).
@@ -277,6 +344,6 @@ B0 is the one decision point: a no-go leaves C2 and F1 needing a smaller surface
 
 ## Not planned
 
-- Moving to ART, or building a system server (the decision above).
+- Moving to ART, or building a system server (the decision above, and "ART, looked at again" for when to ask again).
 - Chromium's WebView.
 - Shipping any part of droidsim.
