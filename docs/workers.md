@@ -8,6 +8,7 @@ takes more of them.
 
 ```bash
 scripts/instrument.py app.apk app-androidTest.apk --workers 4 --xml junit.xml
+scripts/instrument.py app.apk app-androidTest.apk --workers auto --xml junit.xml                   # as many as suit the machine
 scripts/instrument.py app.apk app-androidTest.apk --workers 4 --timings last.xml --xml junit.xml   # longest units first
 scripts/instrument.py app.apk app-androidTest.apk --workers 4 --recycle-tests 200 --retry-isolated 1
 ```
@@ -21,6 +22,9 @@ tests ran before it; with workers that order is not the same from run to run (se
 ## Options
 
 - **`--workers N`**: how many processes run at once. It replaces `--shards N` on one machine, `--isolate` and `-j`.
+  `auto` takes the number from the machine's cores and free memory, as `--shards auto` does, and prints it ([parallel.md](parallel.md#sized-to-the-machine)).
+- **`APKSIM_JOBS`** in the environment: the workers of every run that has it share that many slots, each keeping its own while there is work
+  for it ([parallel.md](parallel.md#one-budget-for-several-runs)).
 - **Units.** A class's tests in the suite's order, cut every 10 tests, so a class of hundreds does not hold the end of
   the run. With `--timings XML` (an earlier run's `--xml`) the cut is by time instead: a unit is at most a twelfth of a
   worker's share of the run (at least 1 s), and the longest units start first. `--group-size N` and `--group-seconds T`
@@ -28,9 +32,9 @@ tests ran before it; with workers that order is not the same from run to run (se
   has some of its tests; `--group-size` larger than the class keeps it whole.
 - **`--recycle-tests N`, `--recycle-seconds T`**: a process ends before it would pass N tests, or at the first unit's end after
   T s, and a fresh one takes over: for a suite whose statics, threads or memory pile up. The next process boots ahead, once
-  a worker is past half of its N or T (`--prewarm N`: at most N waiting, by default as many as workers; `off`: none).
+  a worker is past half of its N or T (`--prewarm N`: at most N waiting, by default as many as workers, with `--workers auto` no more than memory holds; `off`: none).
 - **`--isolate-classes REGEX`** (repeatable): those classes get a process per test, in the same queue. Each is a worker's
-  process given one unit, booted ahead like a recycled one.
+  process given one unit, booted ahead like a recycled one; the worker's shared process waits, idle, until it is done.
 - **`--retry-isolated N`**: a test that failed beside others runs again in a process of its own, up to N times; the last
   attempt wins, marked as a group's is ([parallel.md](parallel.md), "Groups"). Retries go in the queue as they come, so
   they run beside the rest of the suite.
@@ -79,7 +83,7 @@ Neither is there with `--apksim "docker ..."`, or for a process whose CPU time i
 
 Every run ends by saying so ([parallel.md](parallel.md#what-bounded-a-run)); for `--workers N` the slots are the N workers.
 A worker's slot is busy from its process's first unit (a process booting then included) to that process's exit, and passes to
-the next process at once when one is recycled: the old one's teardown is in the CPU and memory, not in the slots. The listing, with
+the next process at once when one is recycled: the old one's teardown is in the CPU and memory, not in the slots. While an isolated test or a retry has its own process, the slot is that one's. The listing, with
 the caches' fill it waits for, is a turn of the first worker's, before any test. Every process is in the CPU and memory once: retries, recycled ones, ones that died or were
 killed, and those booted ahead that no unit came for. The memory line counts those waiting and those still ending as well, so with
 recycling or isolated classes it can be that of more than N processes; at most N recycled ones end at a time.
@@ -171,4 +175,6 @@ Not done: remembering a run's times by itself, so that the next one needs no `--
   `--workers` and checks that each test is in one share.
 - `scripts/workers-check.py APP TEST [--apksim CMD --local DIR]` (CI, in the Linux image): the test app's classes give the same
   results in one process and with recycled workers, two tests ending their process on purpose among them; the suite's run
-  listener hears one start per process; the failing test fails again in its replay.
+  listener hears one start per process; the failing test fails again in its replay; and `--workers auto` gives those results again on
+  a budget (`APKSIM_JOBS`), never holding more slots than it has and none when it is over. `auto-workers` and `jobs-*worker*` in
+  `instrument-check.py` are the same without a JVM: recycled and isolated processes on their worker's slot, two runs at once.
