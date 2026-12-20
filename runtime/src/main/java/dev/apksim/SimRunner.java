@@ -346,7 +346,7 @@ public class SimRunner extends RobolectricTestRunner {
       if (TestActivities.testRun()) AdbServer.frameworkReady();
       if (RealTimeClock.requested()) RealTimeClock.startTest();  // after: Looper needs Robolectric's configuration
       if (Uia.on()) Uia.startTest();  // --uia engine: accessibility is off again until this test uses UiAutomation
-      initJniConstants();
+
       Timing.detail("setup-app-state-done");
       if (System.getProperty("apksim.instrument") == null) return;
       SystemLimits.applicationStarted();
@@ -446,36 +446,6 @@ public class SimRunner extends RobolectricTestRunner {
         TestActivities.testApkContext = ctx;
       } catch (Exception e) {
         System.err.println("[apksim] test APK context: " + e);
-      }
-    }
-
-    private static boolean jniConstantsReady;
-
-    /**
-     * The framework's natives cache java.io/java.nio classes (JniConstants) on first use, in a pthread_once. Run from
-     * a worker, the lookup has failed and the process aborted: a coroutine worker in a test run (ImageDecoder.nCreateFd
-     * under Coil, "Class not found: java/nio/ShortBuffer"), and a running instance under `apksim serve` as its first
-     * frame was sent ("java/nio/LongBuffer", issue 945; rare, why the lookup fails is not known). So every run does it
-     * here, once a process, on the main thread: in a standby before any launch, else after Application.onCreate and
-     * before the app's screens start. The classes are loaded first, in case loading them is what fails.
-     */
-    private static void initJniConstants() {
-      if (jniConstantsReady) return;
-      jniConstantsReady = true;
-      try {
-        for (String c : new String[] {"Buffer", "ByteBuffer", "CharBuffer", "DoubleBuffer", "FloatBuffer", "IntBuffer",
-            "LongBuffer", "ShortBuffer"}) {
-          Class.forName("java.nio." + c, true, android.graphics.BitmapFactory.class.getClassLoader());
-        }
-        java.io.File f = java.io.File.createTempFile("jniconstants", ".bin");
-        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
-          android.graphics.BitmapFactory.decodeFileDescriptor(in.getFD());  // empty file: null, after the cache is filled
-        } finally {
-          f.delete();
-        }
-      } catch (java.io.IOException | ReflectiveOperationException | RuntimeException | LinkageError e) {
-        // Only a precaution: a launch goes on without it.
-        System.err.println("[apksim] JniConstants warm-up failed: " + e);
       }
     }
 
@@ -640,6 +610,9 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.widget.TabWidget", "dev.apksim.ShadowSimTabHost$Widget", "0"},
       {"android.media.MediaCodec", "dev.apksim.video.ShadowSimMediaCodec", "0"},
       {"android.media.MediaCodecList", "dev.apksim.video.ShadowSimMediaCodec$CodecList", "0"},
+      {"android.media.CamcorderProfile", "dev.apksim.ShadowSimCamcorderProfile", "0"},
+      {"android.media.MediaSync", "dev.apksim.video.ShadowSimMediaSync", "0"},
+      {"android.media.MediaHTTPConnection", "dev.apksim.video.MediaHttp", "0"},
       {"android.media.MediaExtractor", "dev.apksim.video.ShadowSimMediaExtractor", "0"},
       {"android.media.MediaMuxer", "dev.apksim.video.ShadowSimMediaMuxer", "0"},
       {"android.media.MediaMetadataRetriever", "dev.apksim.video.ShadowSimMediaMetadataRetriever", "0"},

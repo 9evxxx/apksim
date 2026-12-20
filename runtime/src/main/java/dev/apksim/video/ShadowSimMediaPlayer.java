@@ -31,7 +31,7 @@ import org.robolectric.util.ReflectionHelpers;
  * registered; one this class registered is probed again at every call (Robolectric's keys are coarse: every
  * MediaDataSource is one key, a path its string, so a file rewritten in place or another MediaDataSource would get the
  * first one's duration). A local file that cannot be opened throws FileNotFoundException, as a device does. A source
- * whose length nothing here can read (http, a file of another kind) gets a placeholder length in a running instance; in
+ * whose length nothing here can read (a file of another kind) gets a placeholder length in a running instance; in
  * a test run it stays Robolectric's error, since a test that forgot addMediaInfo() should hear of it.
  */
 @Implements(MediaPlayer.class)
@@ -42,6 +42,9 @@ public class ShadowSimMediaPlayer extends ShadowMediaPlayer {
   private static final boolean TEST_RUN = System.getProperty("apksim.instrument") != null;
 
   private int width, height;
+  private volatile Input remote;
+  private Thread download;
+  private MediaInfo preparedInfo;
 
   /** A source's duration, -1 when it cannot be read. */
   private interface Probe {
@@ -68,15 +71,29 @@ public class ShadowSimMediaPlayer extends ShadowMediaPlayer {
   private void size(Input input) {
     width = height = 0;
     try (MediaInput in = input.open()) {
-      if (in == null || !Mp4.looksLike(in)) return;
-      Mp4.Track t = Mp4.read(in).first(true);
-      if (t == null) return;
-      boolean side = t.rotation == 90 || t.rotation == 270;
-      width = side ? t.height : t.width;
-      height = side ? t.width : t.height;
+      dimensions(in);
     } catch (IOException | RuntimeException e) {
       // it plays without one
     }
+  }
+
+  private record Size(int width, int height) {}
+  private static Size sizeOf(MediaInput in) {
+    try {
+      if (in != null && Mp4.looksLike(in)) {
+        Mp4.Track t = Mp4.read(in).first(true);
+        if (t != null) return t.rotation == 90 || t.rotation == 270 ? new Size(t.height, t.width) : new Size(t.width, t.height);
+      }
+    } catch (IOException | RuntimeException e) {
+      // it plays without one
+    }
+    return new Size(0, 0);
+  }
+
+  private void dimensions(MediaInput in) {
+    Size size = sizeOf(in);
+    width = size.width;
+    height = size.height;
   }
 
   @Implementation
@@ -161,9 +178,106 @@ public class ShadowSimMediaPlayer extends ShadowMediaPlayer {
     }
   }
 
+  /** Registration only. In particular a UI thread calling prepareAsync must never wait for the server. */
+  private void remote(DataSource ds, String path, Map<String, String> headers, List<HttpCookie> cookies) throws IOException {
+    width = height = 0;
+    known(ds, () -> {
+      Map<String, String> copy = headers == null ? null : Map.copyOf(headers);
+      List<HttpCookie> jar = cookies == null ? null : List.copyOf(cookies);
+      remote = () -> MediaHttp.open(path, copy, jar);
+      return MediaProbe.UNKNOWN_MS;
+    });
+  }
+
+  private record Movie(int duration, Size size) {}
+  private static Movie fetch(Input source) throws IOException {
+    try (MediaInput in = source.open()) {
+      return new Movie(MediaProbe.durationMs(in), sizeOf(in));
+    }
+  }
+
+  private void loaded(Movie movie) {
+    width = movie.size.width;
+    height = movie.size.height;
+    preparedInfo = new MediaInfo(movie.duration, 0);
+    remote = null;
+    download = null;
+  }
+
+  @Override
+  public MediaInfo getMediaInfo() {
+    return preparedInfo == null ? super.getMediaInfo() : preparedInfo;
+  }
+
+  @Implementation
+  @Override
+  protected void prepare() {
+    if (remote != null) {
+      try {
+        loaded(fetch(remote));
+      } catch (IOException e) {
+        setState(State.ERROR);
+        ShadowSimMediaPlayer.<RuntimeException>raise(e);
+      }
+    }
+    super.prepare();
+  }
+
+  // ShadowMediaPlayer omits the checked exception from MediaPlayer.prepare().
+  @SuppressWarnings("unchecked")
+  private static <T extends Throwable> void raise(Throwable e) throws T { throw (T) e; }
+
+  @Implementation
+  @Override
+  protected void prepareAsync() {
+    Input source = remote;
+    if (source == null) {
+      super.prepareAsync();
+      return;
+    }
+    // A negative delay asks Robolectric to enter PREPARING without scheduling its own callback.
+    preparedInfo = new MediaInfo(MediaProbe.UNKNOWN_MS, -1);
+    super.prepareAsync();
+    android.os.Handler handler = getHandler();
+    download = Thread.ofPlatform().daemon().name("apksim-media-download").unstarted(() -> {
+      Movie movie;
+      try {
+        movie = fetch(source);
+      } catch (IOException | RuntimeException error) {
+        handler.post(() -> {
+          if (source != remote || getState() != State.PREPARING) return;
+          cancelDownload();
+          invokeErrorListener(MediaPlayer.MEDIA_ERROR_UNKNOWN, MediaPlayer.MEDIA_ERROR_IO);
+        });
+        return;
+      }
+      handler.post(() -> {
+        if (source != remote || getState() != State.PREPARING) return;
+        loaded(movie);
+        invokePreparedListener();
+      });
+    });
+    download.start();
+  }
+
+  private void cancelDownload() {
+    remote = null;
+    preparedInfo = null;
+    if (download != null) download.interrupt();
+    download = null;
+  }
+
+  @Implementation @Override protected void _reset() { cancelDownload(); super._reset(); }
+  @Implementation @Override protected void _release() { cancelDownload(); super._release(); }
+
   @Implementation
   @Override
   protected void setDataSource(String path) throws IOException {
+    if (MediaHttp.accepts(path)) {
+      remote(DataSource.toDataSource(path), path, null, null);
+      super.setDataSource(path);
+      return;
+    }
     known(DataSource.toDataSource(path), () -> local(path) ? pathDuration(filePath(path)) : -1);
     super.setDataSource(path);
     size(() -> MediaInput.local(path) ? MediaInput.path(path) : null);
@@ -172,6 +286,11 @@ public class ShadowSimMediaPlayer extends ShadowMediaPlayer {
   @Implementation
   @Override
   protected void setDataSource(String path, Map<String, String> headers) throws IOException {
+    if (MediaHttp.accepts(path)) {
+      remote(DataSource.toDataSource(path, headers), path, headers, null);
+      super.setDataSource(path, headers);
+      return;
+    }
     known(DataSource.toDataSource(path, headers), () -> local(path) ? pathDuration(filePath(path)) : -1);
     super.setDataSource(path, headers);
     size(() -> MediaInput.local(path) ? MediaInput.path(path) : null);
@@ -181,6 +300,11 @@ public class ShadowSimMediaPlayer extends ShadowMediaPlayer {
   @Implementation
   @Override
   protected void setDataSource(Context context, Uri uri, Map<String, String> headers, List<HttpCookie> cookies) throws IOException {
+    if (MediaHttp.accepts(uri.toString())) {
+      remote(DataSource.toDataSource(context, uri, headers, cookies), uri.toString(), headers, cookies);
+      super.setDataSource(context, uri, headers, cookies);
+      return;
+    }
     known(DataSource.toDataSource(context, uri, headers, cookies), () -> uriDuration(context, uri));
     super.setDataSource(context, uri, headers, cookies);
     size(() -> MediaInput.uri(context, uri));
