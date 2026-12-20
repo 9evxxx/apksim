@@ -21,13 +21,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ptrace.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #include "../elfloader.h"
+#include "../native_census.h"
 
 #ifdef __x86_64__
 void *elf_tls_get_addr(void *index);
@@ -97,7 +100,6 @@ static void s_log_assert(const char *cond, const char *tag, const char *f, ...) 
   fputc('\n', stderr);
   abort();
 }
-static int s_log_is_loggable(int prio, const char *tag, int def) { return prio >= def; }
 
 // ---------------------------------------------------------------- differing constants and layouts
 
@@ -237,6 +239,13 @@ static char *s_setlocale(int category, const char *name) {
 }
 static void *s_newlocale(int mask, const char *name, void *base) { return newlocale(LC_ALL_MASK, name, base); }
 
+static int s_system_property_read(const void *pi, char *name, char *value) {  // ../bionic.c's
+  if (name) name[0] = 0;
+  if (value) value[0] = 0;
+  return 0;
+}
+static const char *s_getprogname(void) { return program_invocation_short_name; }
+
 // Fortify checks glibc does not have.
 static size_t s_strlen_chk(const char *s, size_t c) { return strlen(s); }
 static char *s_strchr_chk(const char *s, int ch, size_t c) { return (char *)strchr(s, ch); }
@@ -251,15 +260,7 @@ static int s_fd_isset_chk(int fd, const fd_set *s, size_t c) { return FD_ISSET(f
 static void *s_memcpy_chk(void *d, const void *s, size_t n, size_t c) { return memcpy(d, s, n); }
 static long s_gettid(void) { return syscall(SYS_gettid); }
 
-// Older code names the standard streams as &__sF[0..2] (bionic FILE is 152 bytes): map those to glibc's.
-static char sF[3 * 152];
-static FILE *map_file(FILE *f) {
-  if ((char *)f == sF) return stdin;
-  if ((char *)f == sF + 152) return stdout;
-  if ((char *)f == sF + 304) return stderr;
-  return f;
-}
-static size_t s_fwrite(const void *p, size_t a, size_t b, FILE *f) { return fwrite(p, a, b, map_file(f)); }
+static size_t s_fwrite(const void *p, size_t a, size_t b, FILE *f) { return fwrite(p, a, b, bionic_file(f)); }
 // FORTIFY's fwrite (React Native's glog writes through it): bionic aborts when the write would read past the buffer.
 static size_t s_fwrite_chk(const void *p, size_t a, size_t b, FILE *f, size_t buf_size) {
   if (b && a > buf_size / b) {
@@ -286,16 +287,20 @@ static char *s_strncpy_chk2(char *d, const char *s, size_t n, size_t dst_len, si
 }
 static char *s_fgets_chk(char *d, int n, FILE *f, size_t c) {
   if (n < 0 || (size_t)n > c) fortify_fatal("fgets", (size_t)n, c);
-  return fgets(d, n, map_file(f));
+  return fgets(d, n, bionic_file(f));
 }
 static size_t s_fread_chk(void *b, size_t size, size_t count, FILE *f, size_t c) {
   size_t total;
   if (__builtin_mul_overflow(size, count, &total) || total > c) fortify_fatal("fread", total, c);
-  return fread(b, size, count, map_file(f));
+  return fread(b, size, count, bionic_file(f));
 }
 static ssize_t s_pread_chk(int fd, void *b, size_t n, off_t off, size_t c) {
   if (n > c) fortify_fatal("pread", n, c);
   return pread(fd, b, n, off);
+}
+static ssize_t s_write_chk(int fd, const void *b, size_t n, size_t c) {
+  if (n > c) fortify_fatal("write", n, c);
+  return write(fd, b, n);
 }
 static ssize_t s_pwrite_chk(int fd, const void *b, size_t n, off_t off, size_t c) {
   if (n > c) fortify_fatal("pwrite", n, c);
@@ -310,16 +315,48 @@ static void s_assert2(const char *file, int line, const char *fn, const char *ms
   abort();
 }
 static int *s_get_h_errno(void) { return __h_errno_location(); }
-static int s_fputs(const char *s, FILE *f) { return fputs(s, map_file(f)); }
-static int s_fputc(int c, FILE *f) { return fputc(c, map_file(f)); }
-static int s_fflush(FILE *f) { return fflush(f ? map_file(f) : NULL); }
-static int s_vfprintf(FILE *f, const char *fmt, va_list v) { return vfprintf(map_file(f), fmt, v); }
+static int s_fputs(const char *s, FILE *f) { return fputs(s, bionic_file(f)); }
+static int s_fputc(int c, FILE *f) { return fputc(c, bionic_file(f)); }
+static int s_fflush(FILE *f) { return fflush(f ? bionic_file(f) : NULL); }
+static int s_vfprintf(FILE *f, const char *fmt, va_list v) { return vfprintf(bionic_file(f), fmt, v); }
 static int s_fprintf(FILE *f, const char *fmt, ...) {
   va_list v;
   va_start(v, fmt);
-  int r = vfprintf(map_file(f), fmt, v);
+  int r = vfprintf(bionic_file(f), fmt, v);
   va_end(v);
   return r;
+}
+// The rest of stdio that takes a FILE, and glibc's C99 scanf (the plain symbol reads `%as` as GNU's allocating one).
+static int s_vfscanf(FILE *f, const char *fmt, va_list v) { return vfscanf(bionic_file(f), fmt, v); }
+static int s_vfwprintf(FILE *f, const wchar_t *fmt, va_list v) { return vfwprintf(bionic_file(f), fmt, v); }
+static int s_vfwscanf(FILE *f, const wchar_t *fmt, va_list v) { return vfwscanf(bionic_file(f), fmt, v); }
+#define FORMATTED(name, C) \
+  static int s_f##name(FILE *f, const C *fmt, ...) { \
+    va_list v; \
+    va_start(v, fmt); \
+    int r = s_vf##name(f, fmt, v); \
+    va_end(v); \
+    return r; \
+  }
+FORMATTED(scanf, char) FORMATTED(wprintf, wchar_t) FORMATTED(wscanf, wchar_t)
+// Android's syslog goes to the log, as ../bionic.c's does; glibc's to a /dev/log no container has.
+static void s_vsyslog(int priority, const char *f, va_list v) {
+  static const char android[] = {7, 7, 7, 6, 5, 4, 4, 3};  // LOG_EMERG, ALERT, CRIT: FATAL ... DEBUG
+  s_log_vprint(android[priority & 7], "syslog", f, v);
+}
+// PTRACE_TRACEME, which libraries call to keep debuggers off, would make the launcher (or the container's init) this
+// process's tracer: it waits for no stops, so the first signal would stop the JVM for good. A forked child's is real.
+static pid_t own_pid;
+__attribute__((constructor)) static void keep_own_pid(void) { own_pid = getpid(); }
+static long s_ptrace(int request, int pid, void *addr, void *data) {
+  if (request == PTRACE_TRACEME && getpid() == own_pid) return 0;
+  return ptrace(request, pid, addr, data);
+}
+static void s_syslog(int priority, const char *f, ...) {
+  va_list v;
+  va_start(v, f);
+  s_vsyslog(priority, f, v);
+  va_end(v);
 }
 static void *s_null(void) { return NULL; }
 // An app's descriptors are never a terminal on a device; here 0 to 2 can be. glibc's termios is 60 bytes, bionic's 36.
@@ -426,7 +463,22 @@ ATTR1(getschedpolicy, int *) ATTR1(setinheritsched, int) ATTR1(getinheritsched, 
 #endif
 
 #ifndef __aarch64__
-static inline pthread_mutex_t *host_mutex(void *m) { return m; }  // glibc's own on x86_64
+// glibc's own on x86_64, whose type is in __kind (the int at 16), once a static initialiser's is there: Android has it
+// in bits 14-15 of the first int, which is glibc's lock word, so the first lock waited for ever. No other mutex's lock
+// word is either number: it is 0 to 2, or a thread's id in one whose kind has more bits (robust, priority inheriting).
+static pthread_mutex_t *host_mutex(void *m) {
+  _Atomic int *lock = m, *kind = (_Atomic int *)((char *)m + 16);
+  int v = atomic_load_explicit(lock, memory_order_relaxed);
+  if ((v == 1 << 14 || v == 2 << 14) && !(atomic_load(kind) & ~3)) {
+    atomic_store(kind, v >> 14);  // PTHREAD_MUTEX_RECURSIVE and _ERRORCHECK: 1 and 2 on both
+    atomic_compare_exchange_strong(lock, &v, 0);
+  }
+  return m;
+}
+static int s_mutex_lock(void *m) { return pthread_mutex_lock(host_mutex(m)); }
+static int s_mutex_trylock(void *m) { return pthread_mutex_trylock(host_mutex(m)); }
+static int s_mutex_timedlock(void *m, const struct timespec *t) { return pthread_mutex_timedlock(host_mutex(m), t); }
+static int s_mutex_clocklock(void *m, clockid_t c, const struct timespec *t) { return pthread_mutex_clocklock(host_mutex(m), c, t); }
 #endif
 
 // pthread_cond_t is 48 bytes on both, but bionic's is only int-aligned while glibc uses 64-bit atomics on its
@@ -573,7 +625,11 @@ static int s_dl_iterate_phdr(int (*cb)(APhdrInfo *, size_t, void *), void *data)
 typedef struct { const char *name; void *fn; } Entry;
 #define E(a, b) {a, (void *)b}
 static const Entry table[] = {
-    E("__errno", s_errno), E("_ctype_", a_ctype), E("__sF", sF),
+#ifndef __aarch64__
+    E("pthread_mutex_lock", s_mutex_lock), E("pthread_mutex_trylock", s_mutex_trylock),
+    E("pthread_mutex_timedlock", s_mutex_timedlock), E("pthread_mutex_clocklock", s_mutex_clocklock),
+#endif
+    E("__errno", s_errno), E("_ctype_", a_ctype),
     E("pthread_cond_init", s_cond_init), E("pthread_cond_destroy", s_cond_destroy), E("pthread_cond_signal", s_cond_signal),
     E("pthread_cond_broadcast", s_cond_broadcast), E("pthread_cond_wait", s_cond_wait), E("pthread_cond_timedwait", s_cond_timedwait), E("pthread_cond_clockwait", s_cond_clockwait),
     E("pthread_cond_timedwait_monotonic_np", s_cond_timedwait_monotonic),
@@ -601,16 +657,21 @@ static const Entry table[] = {
     E("setjmp", _setjmp), E("sigsetjmp", _setjmp), E("_setjmp", _setjmp),
     E("longjmp", _longjmp), E("siglongjmp", _longjmp), E("_longjmp", _longjmp),
     E("fwrite", s_fwrite), E("__fwrite_chk", s_fwrite_chk), E("fputs", s_fputs), E("fputc", s_fputc), E("fflush", s_fflush), E("fprintf", s_fprintf),
-    E("vfprintf", s_vfprintf), E("eglGetCurrentContext", s_null),
+    E("vfprintf", s_vfprintf), E("fscanf", s_fscanf), E("vfscanf", s_vfscanf), E("fwprintf", s_fwprintf), E("vfwprintf", s_vfwprintf),
+    E("fwscanf", s_fwscanf),
+    // By address, for the same reason: dlsym finds the plain symbol.
+    E("sscanf", sscanf), E("vsscanf", vsscanf), E("swscanf", swscanf), E("vswscanf", vswscanf), E("scanf", scanf), E("vscanf", vscanf),
+    E("wscanf", wscanf), E("vwscanf", vwscanf), E("vfwscanf", s_vfwscanf), E("syslog", s_syslog), E("vsyslog", s_vsyslog), E("eglGetCurrentContext", s_null),
     E("__system_property_get", s_system_property_get), E("__system_property_find", s_system_property_find), E("__system_property_read_callback", s_system_property_read_callback),
+    E("__system_property_read", s_system_property_read), E("getprogname", s_getprogname), E("pthread_atfork", s_zero),
     E("android_get_device_api_level", s_api_level), E("android_set_abort_message", s_set_abort_message),
     E("android_fdsan_exchange_owner_tag", s_noop), E("android_fdsan_close_with_tag", close), E("android_fdsan_get_owner_tag", s_zero),
     E("__android_log_print", s_log_print), E("__android_log_vprint", s_log_vprint), E("__android_log_write", s_log_write),
-    E("__android_log_buf_write", s_log_buf_write), E("__android_log_buf_print", s_log_buf_print), E("__android_log_assert", s_log_assert), E("__android_log_is_loggable", s_log_is_loggable),
+    E("__android_log_buf_write", s_log_buf_write), E("__android_log_buf_print", s_log_buf_print), E("__android_log_assert", s_log_assert),
     E("tcgetattr", s_no_terminal), E("tcsetattr", s_no_terminal),
     E("sysconf", s_sysconf), E("getaddrinfo", s_getaddrinfo), E("freeaddrinfo", s_freeaddrinfo), E("gai_strerror", s_gai_strerror),
     E("getnameinfo", s_getnameinfo),
-    E("newlocale", s_newlocale), E("setlocale", s_setlocale), E("gettid", s_gettid),
+    E("newlocale", s_newlocale), E("setlocale", s_setlocale), E("gettid", s_gettid), E("ptrace", s_ptrace),
     E("__gnu_strerror_r", s_gnu_strerror_r),
     E("__strlen_chk", s_strlen_chk), E("__strchr_chk", s_strchr_chk), E("__strrchr_chk", s_strrchr_chk),
     E("__strlcpy_chk", s_strlcpy_chk), E("__strlcat_chk", s_strlcat_chk), E("strlcpy", s_strlcpy), E("strlcat", s_strlcat),
@@ -618,7 +679,7 @@ static const Entry table[] = {
     E("__memcpy_chk", s_memcpy_chk),
     E("__memchr_chk", s_memchr_chk),
     E("__strncpy_chk2", s_strncpy_chk2), E("__fgets_chk", s_fgets_chk), E("__fread_chk", s_fread_chk), E("__pread_chk", s_pread_chk),
-    E("__pwrite_chk", s_pwrite_chk), E("__readlink_chk", s_readlink_chk), E("__assert2", s_assert2), E("__get_h_errno", s_get_h_errno),
+    E("__pwrite_chk", s_pwrite_chk), E("__write_chk", s_write_chk), E("__readlink_chk", s_readlink_chk), E("__assert2", s_assert2), E("__get_h_errno", s_get_h_errno),
     E("ATrace_beginSection", s_noop), E("ATrace_endSection", s_noop), E("ATrace_isEnabled", s_zero),
     E("ATrace_beginAsyncSection", s_noop), E("ATrace_endAsyncSection", s_noop), E("ATrace_setCounter", s_noop),
     E("__cxa_atexit", s_cxa_atexit), E("__cxa_finalize", s_cxa_finalize), E("__cxa_thread_atexit_impl", s_cxa_atexit),
@@ -626,15 +687,14 @@ static const Entry table[] = {
     E("dl_iterate_phdr", s_dl_iterate_phdr),
 };
 
-static void *host_libz;
-static void open_libz(void) { host_libz = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL); }
-
 void *bionic_lookup(const char *name) {
   if (!a_ctype['a' + 1]) init_ctype();
   void *common = common_lookup(name);
   if (common) return common;
   void *wide = wchar_lookup(name);  // glibc's convert by the process's locale, "C" in the image
   if (wide) return wide;
+  void *libc = libc_lookup(name);
+  if (libc) return libc;
   void *graphics = jnigraphics_lookup(name);
   if (graphics) return graphics;
   void *assets = assets_lookup(name);
@@ -644,12 +704,19 @@ void *bionic_lookup(const char *name) {
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
     if (!strcmp(table[i].name, name)) return table[i].fn;
   }
+  // Only what the census says is as Android's (../bionic.c). glibc and bionic share the kernel's structs and numbers, so
+  // that is most of it; what the JVM or Robolectric's library has under this name never is.
+  if (!census_host_same(name) && !native_fallthrough) return NULL;
   void *p = dlsym(RTLD_DEFAULT, name);
   if (p) return p;
-  // libz.so is a system library for the loader (is_system_lib), but a Temurin JVM keeps its zlib private, so
-  // RTLD_DEFAULT has none of its symbols (issue 148: inflate/deflate fell to the stubs, SIGILL in a Rust SDK). Look in the
-  // host's own libz, opened once; zlib exports nothing else, so asking it for any other name is harmless.
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, open_libz);
-  return host_libz ? dlsym(host_libz, name) : NULL;
+  // A Temurin JVM keeps its zlib private, and its C++ library, so RTLD_DEFAULT has none of their symbols (issue 148:
+  // inflate and deflate fell to the stubs). Look in the image's own, opened once.
+  static const char *const files[] = {"libz.so.1", "libstdc++.so.6"};
+  static _Atomic(void *) libs[2];
+  for (int i = 0; i < 2; i++) {
+    void *lib = atomic_load(&libs[i]);
+    if (!lib) atomic_store(&libs[i], lib = dlopen(files[i], RTLD_NOW | RTLD_LOCAL));
+    if (lib && (p = dlsym(lib, name))) return p;
+  }
+  return NULL;
 }

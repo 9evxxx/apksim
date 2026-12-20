@@ -1,5 +1,7 @@
 package dev.apksim.composeapp
 
+import android.graphics.SurfaceTexture
+import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -196,7 +198,48 @@ class NativeLoaderTest {
 
   // Imports nothing implements fail as the function does: NULL, 0, an error number (issue 897: glGetStringi's -1 crashed
   // the app in strlen).
-  @Test fun missingImportsFailAsTheFunctionDoes() = assertEquals("ok", MissingFixture.check())
+  @Test fun missingImportsFailAsTheFunctionDoes() {
+    val texture = SurfaceTexture(0)
+    val surface = Surface(texture)
+    assertEquals("ok", MissingFixture.check(surface))
+    surface.release()
+    texture.release()
+  }
+
+  // Names macOS, glibc or the JVM exports with another behaviour are missing imports, not bound (scripts/native-census.tsv).
+  @Test fun aHostsOtherFunctionOfTheSameNameIsNotBound() {
+    assumeTrue(!fallthrough && System.getProperties().stringPropertyNames().any { it.startsWith("apksim.") })
+    assertEquals("refused", MissingFixture.refused())
+  }
+
+  // `--jvm -Dapksim.nativeFallthrough=true` (native-loader-check.sh), which binds them again. It goes with the switch.
+  private val fallthrough = System.getProperty("apksim.nativeFallthrough") == "true"
+
+  @Test fun theFallthroughSwitchBindsTheHostsFunctions() {
+    assumeTrue(fallthrough)
+    assertEquals("setitimer was bound (errno 0)", MissingFixture.refused())
+  }
+
+  // The same numbers, structs and types as bionic's where the host's differ: error numbers, long double, rounding
+  // modes, regex_t, passwd, pathconf, sendfile, getnameinfo, the __sF streams (hostfixture.c).
+  @Test fun numbersAndLongDoublesAreAndroids() = assertEquals("ok", libc("numbers"))
+
+  @Test fun textAndPathFunctionsAreAndroids() = assertEquals("ok", libc("text"))
+
+  // Byte and wide character classes, order, dates and nl_langinfo: the "C" locale with UTF-8, whatever the host's is.
+  @Test fun localeFunctionsAreAndroids() = assertEquals("ok", libc("locale"))
+
+  // glob_t and the GLOB_ numbers, popen's "e", hdestroy, zlib's CRC table, groups.
+  @Test fun globAndOtherHostFunctionsAreAndroids() = assertEquals("ok", libc("glob"))
+
+  // ptrace(PTRACE_TRACEME) as anti-debugging code calls it: on Linux the launcher became the JVM's tracer, and the next
+  // signal stopped the process for good. Not on a device, where zygote would become it.
+  @Test fun aLibraryThatTracesItselfIsNotTraced() {
+    assumeTrue(System.getProperties().stringPropertyNames().any { it.startsWith("apksim.") })
+    assertEquals("ok", libc("traceme"))
+  }
+
+  @Test fun filesAndSocketsTransferAsOnAndroid() = assertEquals("ok", libc("transfers"))
 
   // Overloaded natives bound by their long JNI names, one naming a nested class (LoaderFixture$Callback, spelled
   // _00024 in the symbol): the binder compared against an unescaped '$' and left it unbound (issue 813).

@@ -26,6 +26,10 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
+# A pull request's own scripts run here: the token reads and no more.
+permissions:
+  contents: read
+
 jobs:
   # What a pull request or push to main changed, so that only the checks it can affect run (manual runs run all):
   # - code: anything but docs and text files (Markdown, .txt, docs/, licence and notice files, .claude/). Without it no
@@ -67,7 +71,7 @@ jobs:
           docs='(\.md|\.txt)$|^docs/|^\.claude/|^website/|^scripts/docs-site\.py$|^\.github/workflows/docs\.yml$|^(LICENSE|NOTICE)(\.md|\.txt)?$'
           linux_only='^(testapks/|docker/|native/linux/|packaging/|\.github/actions/|\.github/workflows/(release|corpus|retry-hosted-runner)\.yml$|scripts/hooks/|scripts/jdi/)|^scripts/[^/]+\.(py|java|json)$|^scripts/(ci-smoke|docker-build|check-[a-z0-9-]+|[a-z0-9-]+-check)\.sh$'
           arm='^(native/|docker/|build\.gradle\.kts$|settings\.gradle|gradle/|\.github/actions/linux-build/|testapks/[a-z0-9-]+-fixture/|scripts/(ci-smoke|docker-build)\.sh$)'
-          loader_re='^(native/[^/]+$|scripts/((build-native|prepare-runtime|setup|native-loader-check|native-overflow-check)\.sh|instrument\.py)$|runtime/src/main/java/dev/apksim/(ElfLoader|FastNativeLoader|Native[A-Za-z]*|DevicePaths|Crashes)\.java$|testapks/(loader|bitmap)-fixture/|testapks/composeapp/app/src/main/(jniLibs/|assets/loader-fixture/|kotlin/.*/(Loader|OnLoad|Page|Bitmap)Fixtures?\.kt$)|testapks/composeapp/app/src/androidTest/kotlin/.*/Native[A-Za-z]*Test\.kt$|\.github/workflows/ci\.yml$)'
+          loader_re='^(native/[^/]+$|scripts/((build-native|prepare-runtime|setup|native-loader-check|native-overflow-check)\.sh|(instrument|native-census|native-stubs-check|so-imports)\.py)$|runtime/src/main/java/dev/apksim/(ElfLoader|FastNativeLoader|Native[A-Za-z]*|DevicePaths|Crashes)\.java$|testapks/(loader|bitmap)-fixture/|testapks/composeapp/app/src/main/(jniLibs/|assets/loader-fixture/|kotlin/.*/(Loader|OnLoad|Page|Bitmap)Fixtures?\.kt$)|testapks/composeapp/app/src/androidTest/kotlin/.*/Native[A-Za-z]*Test\.kt$|\.github/workflows/ci\.yml$)'
           if [ -n "$files" ]; then
             printf '%s\n' "$files" | grep -qvE "$docs" || code=false
             mac=$(printf '%s\n' "$files" | grep -vE "$docs" | grep -vE "$linux_only" || true)
@@ -248,8 +252,8 @@ jobs:
         run: python3 scripts/known-gaps-check.py --static
       - name: Launch options (every launcher option decided for serve, beam and mcp)
         run: python3 scripts/check-launch-options.py
-      - name: Variadic bionic functions (each has an entry in the Mac's shim)
-        run: python3 scripts/check-variadics.py
+      - name: Native census (every NDK symbol classified, as the shim's tables and the loader's generated one have it)
+        run: python3 scripts/native-census.py
       - name: apksim avd (install, Studio's Start flags, Wipe Data, uninstall; a stand-in launcher, no Studio or SDK)
         run: scripts/check-avd.sh
       - name: Bundle index (index.json per shard, the merge, partial evidence for a dead process; no apksim)
