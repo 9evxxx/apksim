@@ -158,7 +158,9 @@ A4, 2026-12-13, ~147 MB on `v0.88.0`, ~350 MB before 2026-11-14).
   the race fix's launcher failed the gate as CI did, main's passed, and with the launcher dropping the variable at
   its start (`unset`, Darwin; the JVM still gets it from `ENVP`) the gate passed twice with no deaths and an
   instance's spawn boots a standby. Linux keeps its rule (an inherited `LD_PRELOAD` is kept, without a second
-  libdevicepaths): a preloaded `.so` loads into any binary there.
+  libdevicepaths): a preloaded `.so` loads into any binary there. Since 2026-12-19 the Mac's libraries also take the
+  variable out of the JVM's own environment once dyld has loaded them (`take_preload_variable`): its `-XX:OnError` shell
+  is an arm64e system command too, so on such a Mac a native crash ended without its summary (CI's `mac-native`).
 - **A launch that throws** (`Main.main`): any exception out of the launch is printed as the JVM prints it and ends
   the process with status 1 through `Standby.haltNow`, so the client gets its exit code. Before, `main` simply threw:
   a cold JVM then exited 1, but a standby's warm-up leaves Robolectric's non-daemon `SDK 36 Main Thread`, so a warm
@@ -412,7 +414,7 @@ before the hand-off and after the first frame (`jcmd` cannot attach inside the s
   first frame). Built in the background (`apksim-client detach`, `taskpolicy -c utility` / `nice`, log in
   `cache/cds/build.log`, one build at a time through `build.pid`, a `KEY.failed` marker stops retries; the 5 built
   last are kept) by the first eligible cold launch that finds none. Eligible: a cold launch (not a standby, so warm
-  launches do not use it), not a test run, beam, `--jvm`, `--debug`, `--coverage`, `--ui-inspect`, `-Dapksim.deps`,
+  launches do not use it), not a test run, beam, `--jvm` (but for `-Dapksim.gapsAtExit`, which corpus-run.py adds), `--debug`, `--coverage`, `--ui-inspect`, `-Dapksim.deps`,
   `-Dapksim.classCache=false`, `APKSIM_AOT_RELOCATE=1` or `APKSIM_FLAT_FRAMEWORK=0`, with `app.aot` built for this
   folder. `APKSIM_APK_AOT=0` turns it off, `APKSIM_APK_AOT_AUTO=0` only the background build. The sandbox denies the
   app writes to `cache/cds/`.

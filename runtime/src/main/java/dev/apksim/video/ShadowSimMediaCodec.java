@@ -192,6 +192,7 @@ public class ShadowSimMediaCodec extends ShadowMediaCodec {
 
   private Decoder decoder;
   private AudioDecoder audio;
+  private String canonicalName;
 
   /** Video codecs not yet released, for the `video` control command. */
   private static final Set<Decoder> LIVE = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -236,6 +237,26 @@ public class ShadowSimMediaCodec extends ShadowMediaCodec {
       audio = new AudioDecoder(codec == MP3, this);
       ReflectionHelpers.setField(this, "fakeCodec", audio);
     }
+    canonicalName = !nameIsType ? name : decoder != null ? decoder.name : codec == AAC ? AAC_DECODER : codec == MP3 ? MP3_DECODER : nameOfType(name, encoder);
+  }
+
+  /**
+   * The name of a codec made by a type with no decoder here: a listed one's (a test may add its own to Robolectric's
+   * list), else one made up from the type ("apksim.opus.decoder"), as a device would have refused to make the codec and
+   * Robolectric's copies its input to its output.
+   */
+  private static String nameOfType(String type, boolean encoder) {
+    for (MediaCodecInfo info : new android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).getCodecInfos()) {
+      if (info.isEncoder() != encoder) continue;
+      for (String t : info.getSupportedTypes()) if (t.equalsIgnoreCase(type)) return info.getName();
+    }
+    return "apksim." + type.substring(type.indexOf('/') + 1) + (encoder ? ".encoder" : ".decoder");
+  }
+
+  /** The codec's name in MediaCodecList, which getName answers too for one made by type (both were null). */
+  @Implementation
+  protected String getCanonicalName() {
+    return canonicalName;
   }
 
   /**
