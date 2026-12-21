@@ -4,6 +4,7 @@
 Usage: throughput.py APP.apk TEST.apk [--rounds N] [--arms "NAME..."] [--arm NAME=OPTIONS]... [--apksim CMD] [--wrap CMD]
                      [--json FILE] [--markdown FILE] [--logs DIR] [--max-others CORES] [--no-warm-up] [-- INSTRUMENT_OPTION... [-- APKSIM_OPTION...]]
        throughput.py --table FILE.json... [--max-others CORES]   the table again, from one or more --json files (their runs pooled)
+       throughput.py --compare-xml BASE.xml RUN.xml...  check ordinary instrument.py reports, including --suites
        throughput.py --machine                what the machine offers: cores and memory, limits of a container included
 
 An arm is one way to run the whole suite, given as instrument.py options. The built-in names (--arms, default
@@ -29,8 +30,8 @@ of memory compresses idle pages, which leave `rss` and stay in `private`, so siz
 processes over 100 MB at once, failures, retries and skips. `retried` are the tests that failed beside others and ran again in
 a process of their own (--retry-isolated): passing there is no failure, so they are counted and named apart, and
 their second run is in the arm's time and CPU. Below the table: the tests that ended differently from the first arm's, the
-longest single test (no run can be shorter), and the cheapest arm within 10% of the fastest, out of the arms whose every
-run ran the whole suite (the others are named: a process that died early is quick). `others` is the CPU the rest
+longest single test (no run can be shorter), and the cheapest arm within 10% of the fastest, among arms whose every
+run passed without retries and matched the first arm's test names and skips. Put a known-good schedule first. `others` is the CPU the rest
 of the machine used meanwhile, in cores: a run beside a busy neighbour is not comparable with one beside an idle machine, and --max-others CORES leaves such runs
 out of the table (the JSON keeps every run).
 
@@ -41,8 +42,9 @@ started meanwhile on Linux, and not measured elsewhere. Better: run this script 
 is run there (docs/parallel.md "Measuring a machine").
 Exits 1 when a run gave no results or ran no test. A suite's own failures are reported, not an error. SIGINT, SIGTERM and
 SIGHUP end the run under way with all its processes first."""
-import argparse, ctypes, json, os, platform, shlex, signal, statistics, subprocess, sys, tempfile, threading, time
+import argparse, ctypes, hashlib, json, os, platform, shlex, signal, statistics, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MB = 1024 * 1024
@@ -278,15 +280,71 @@ class Sampler(threading.Thread):
                 self.peak[key] = max(self.peak[key], value)
 
 
+def outcome(c):
+    if c.find("failure") is not None or c.find("error") is not None:
+        return "failed"
+    return "skipped" if c.find("skipped") is not None else "passed"
+
+
+def report_cases(path):
+    """Only instrument.py's two JUnit shapes. Compare suite names as well as repeated test names."""
+    root = ET.parse(path).getroot()
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    if root.tag not in ("testsuite", "testsuites") or not suites:
+        raise ValueError("expected an instrument.py report")
+    cases = Counter()
+    for suite in suites:
+        name = suite.get("name", "")
+        tests = suite.findall("testcase")
+        if not tests or int(suite.get("tests", "-1")) != len(tests):
+            raise ValueError(f"{name}: empty or incomplete suite")
+        if int(suite.get("failures", "0")) or int(suite.get("errors", "0")):
+            raise ValueError(f"{name}: failed suite")
+        for c in tests:
+            cls, method, status = c.get("classname"), c.get("name"), outcome(c)
+            if not cls or not method or status == "failed":
+                raise ValueError(f"{name}: failed or unnamed test {cls}#{method}")
+            if c.find("properties/property[@name='apksim.retried']") is not None:
+                raise ValueError(f"{name}: retried {cls}#{method}")
+            cases[name, cls, method, status] += 1
+    if int(root.get("tests", "-1")) != sum(cases.values()):
+        raise ValueError("incomplete report")
+    return cases
+
+
+def compare_xml(paths):
+    baseline = None
+    different = False
+    for path in paths:
+        try:
+            cases = report_cases(path)
+        except (OSError, ValueError, ET.ParseError) as e:
+            sys.exit(f"{path}: {e}")
+        if baseline is None:
+            baseline = cases
+        elif cases == baseline:
+            print(f"{path}: matched all {sum(cases.values())} outcomes in {paths[0]}")
+        else:
+            different = True
+            for what, changed in (("missing", baseline - cases), ("extra", cases - baseline)):
+                for (name, cls, method, status), n in sorted(changed.items()):
+                    print(f"{path}: {what} {n} x {name} {cls}#{method} ({status})", file=sys.stderr)
+    if different:
+        sys.exit(1)
+
+
 def read_xml(path):
     """(tests, {Class#method: "failed" | "skipped"} of those that did not pass, the 10 longest [[test, seconds]...],
-    {Class#method: first failure} of those that failed in a shared process and ran again alone, however that ended)."""
+    {Class#method: first failure} of those that failed in a shared process and ran again alone, however that ended,
+    and a digest of the test identities and results, including repeats but independent of order)."""
+    outcomes = []
     tests, other, times, retried = 0, {}, [], {}
     for c in ET.parse(path).iter("testcase"):
         cls, name = c.get("classname") or "", c.get("name") or ""
         test = f"{cls}#{name}"
-        status = "failed" if c.find("failure") is not None else "skipped" if c.find("skipped") is not None else None
-        if status:
+        status = outcome(c)
+        outcomes.append((cls, name, status))
+        if status != "passed":
             other[test] = status
         if cls.startswith("(") or (name in ("", "null") and status == "failed"):
             continue  # a process's own entry ("(run)") or a class's (@BeforeClass): a failure, but no test
@@ -300,7 +358,8 @@ def read_xml(path):
                 # alone in its process: the time is the process's, so without its start-up and exit
                 sec = max(0.0, sec - float(prop["apksim.startup_seconds"]) - float(prop["apksim.exit_seconds"]))
             times.append([test, round(sec, 3)])
-    return tests, other, sorted(times, key=lambda t: -t[1])[:10], retried
+    digest = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest()
+    return tests, other, sorted(times, key=lambda t: -t[1])[:10], retried, digest
 
 
 def measure(spec):
@@ -351,7 +410,7 @@ def measure(spec):
     else:
         out.update({k: round(v) for k, v in sampler.peak.items()})
     try:
-        out["tests"], out["not_passed"], out["longest"], out["retried"] = read_xml(spec["xml"])
+        out["tests"], out["not_passed"], out["longest"], out["retried"], out["outcomes_sha256"] = read_xml(spec["xml"])
         if not out["tests"]:
             out["error"] = f"no test ran (instrument.py exited with {p.returncode}): {', '.join(out['not_passed']) or 'none found'}"
     except (OSError, ET.ParseError) as e:
@@ -466,6 +525,8 @@ def med(values):
 def summarise(doc):
     """--json's document -> its "summary": one entry per arm, in order."""
     out, whole = {}, max((r["tests"] for r in doc["runs"] if "error" not in r), default=0)
+    baseline = next(iter(doc["arms"]))
+    expected = next((r.get("outcomes_sha256") for r in doc["runs"] if r["arm"] == baseline and "error" not in r), None)
     for arm in doc["arms"]:
         all_runs = [r for r in doc["runs"] if r["arm"] == arm]
         runs = [r for r in all_runs if "error" not in r]
@@ -497,8 +558,19 @@ def summarise(doc):
         why = ([f"{len(all_runs) - len(runs)} of {len(all_runs)} runs gave no results"] if len(runs) < len(all_runs) else []) \
             + ([f"a process did not finish in {dead} of {len(runs)} runs"] if dead else []) \
             + ([f"ran {fewest:g} of {whole:g} tests"] if fewest < whole else [])
+        if any(r["status"] or "failed" in r["not_passed"].values() for r in runs):
+            why.append("failed tests or nonzero exit")
+        if any(r.get("retried") for r in runs):
+            why.append("retried tests")
+        if not all(r.get("outcomes_sha256") for r in runs):
+            why.append("older results without test identities")
+        elif expected and any(r["outcomes_sha256"] != expected for r in runs):
+            why.append(f"test names or outcomes differ from {baseline}'s first run")
         if why:
             out[arm]["left_out"] = ", ".join(why)
+    if out[baseline].get("left_out"):
+        for stats in out.values():
+            stats.setdefault("left_out", f"no reliable baseline from {baseline}")
     return out
 
 
@@ -567,6 +639,8 @@ def notes(doc, summary):
             line += (f"; least CPU within 10% of it: {cheap} ({good[cheap]['wall_s']:.0f} s, "
                      f"{good[cheap]['cpu_s']:.0f} CPU-s)" if cheap != fast else ", and the least CPU within 10% of it")
         out.append(line)
+    elif len(good) == 1 and len(summary) > 1:
+        out.append(f"only {next(iter(good))} matched the baseline without failures or retries")
     out += [f"{a} is not compared with the others: {s['left_out']}" for a, s in summary.items() if s.get("left_out")]
     if doc.get("warm_up") and "error" not in doc["warm_up"]:
         w = doc["warm_up"]
@@ -661,10 +735,15 @@ def main():
     ap.add_argument("--logs", metavar="DIR", help="keep each run's output and JUnit XML here")
     ap.add_argument("--max-others", type=float, metavar="CORES",
                     help="leave runs out of the table beside which the rest of the machine used more than CORES")
+    ap.add_argument("--compare-xml", nargs="+", metavar="FILE")
     ap.add_argument("--table", nargs="+", metavar="FILE")
     ap.add_argument("--machine", action="store_true")
     ap.add_argument("--measure", metavar="SPEC", help=argparse.SUPPRESS)  # one run, under --wrap: measure()
     a = ap.parse_args(argv)
+    if a.compare_xml:
+        if len(a.compare_xml) < 2:
+            ap.error("--compare-xml needs a reference and at least one candidate report")
+        return compare_xml(a.compare_xml)
     if a.measure:
         with open(a.measure) as f:
             spec = json.load(f)
