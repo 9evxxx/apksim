@@ -84,7 +84,10 @@ to tags matching `v*`. Its four environment secrets are `MAC_CERTIFICATE` (base6
 PKCS#12 export containing one Developer ID Application certificate and private key),
 `MAC_CERTIFICATE_PASSWORD`, `MAC_APPLE_ID` and `MAC_APP_PASSWORD` (a dedicated app-specific password).
 Keep these out of repository secrets. The signing job reads the team from the identity and uses a temporary
-keychain. Only the signing step receives those secrets. Missing credentials or a rejected submission stop the tag.
+keychain. It puts that keychain first on the hosted runner’s search list during signing and restores the list
+on exit. With only `codesign --keychain`, the first 0.99.0 run found the identity with `security find-identity`
+but failed signing Conscrypt with “The specified item could not be found in the keychain”. The certificate
+chain lookup uses the search list even with an explicit identity. Only the signing step receives those secrets. Missing credentials or a rejected submission stop the tag.
 
 `scripts/notarize-release.sh VERSION dist` checks both hashes, unpacks the promoted or rebuilt tarball, signs
 and submits it, then repacks it and updates SHA256SUMS. A fresh step runs the same script with `--verify` to
