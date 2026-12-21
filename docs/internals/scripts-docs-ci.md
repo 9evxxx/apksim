@@ -575,7 +575,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Python tools; skipped jobs count as passed for the required checks, which a workflow path filter would leave pending).
   Concurrency cancels superseded runs on both pull requests and pushes to `main` (scoped by `event_name` so a push never cancels a manual `workflow_dispatch` run).
   `.github/workflows/retry-hosted-runner.yml`: on `workflow_run` completion of `ci` or `release` pushes to `main`, if `main` has not moved on, `run_attempt < 3`, and every non-success/non-skipped non-gate job was cancelled with `"not acquired by Runner of type hosted"`, reruns the failed jobs (`gh run rerun --failed`); never reruns real test/build failures.
-  `mac-native` (a `macos-15` runner, always GitHub's; after `build`, for its APKs; on pull requests only when `native/`,
+  For a reviewed same-repository PR, an operator can reserve a disposable Mac for either `startup-gate` or
+  `mac-native` by head SHA and attempt (`MAC_STARTUP_GATE_<sha>_<run>_<attempt>` or
+  `MAC_NATIVE_<sha>_<run>_<attempt>`, docs/startup-gate.md). This takes precedence over the usual runner.
+  `mac-native` (by default on `macos-15`; after `build`, for its APKs; on pull requests only when `native/`,
   the loader's Java, the fixture libraries or their tests change, always on `main`; not required): `setup.sh --no-train`
   with no SDK in sight, as release.yml's `package` job builds, then `native-loader-check.sh`. Its first runs here found
   the timerfd race native.md describes.
