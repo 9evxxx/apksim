@@ -394,6 +394,15 @@
                 <data android:scheme="apksim" android:host="timezone" />
             </intent-filter>
         </activity>
+        <!-- apksim://alarms: alarms on the elapsedRealtime clock and on the wall clock, and how often each has fired. -->
+        <activity android:name=".AlarmsActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="apksim" android:host="alarms" />
+            </intent-filter>
+        </activity>
         <!-- apksim://fold: the fold as Jetpack WindowManager reports it (the pixel-10-pro-fold device, `fold`). -->
         <activity android:name=".FoldActivity" android:exported="true">
             <intent-filter>

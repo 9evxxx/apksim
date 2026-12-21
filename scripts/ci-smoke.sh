@@ -591,6 +591,20 @@ echo "Time ticks: $before -> $crossed -> $same"
   || { echo "the app did not hear one ACTION_TIME_TICK at the minute boundary" >&2; exit 1; }
 drive back 'wait 1000' >/dev/null
 
+# Alarms on the wall clock (RTC): each fires once the app's clock reaches it, whichever context's AlarmManager set it, a
+# repeating one once for all the times it missed, a cancelled one never, and `clock` makes later ones due (the test
+# app's apksim://alarms counts them). Robolectric posted them decades ahead, so an app's reminders never came.
+alarms_fired() { drive nodes | grep -oE 'text="(elapsed|soon|context|repeat|hour|cancelled): [0-9]+"' | grep -oE '[a-z]+: [0-9]+' | tr '\n' ' '; }
+drive 'clock 2026-01-01T09:00:00Z' 'open apksim://alarms' 'wait 4000' >/dev/null
+soon="$(alarms_fired)"
+drive 'clock 2026-01-01T10:45:00Z' 'wait 1500' >/dev/null
+later="$(alarms_fired)"
+echo "Alarms: $soon-> $later"
+[[ "$soon" == 'elapsed: 1 soon: 1 context: 1 repeat: 1 hour: 0 cancelled: 0 ' \
+  && "$later" == 'elapsed: 1 soon: 1 context: 1 repeat: 2 hour: 1 cancelled: 0 ' ]] \
+  || { echo "alarms set for a time of day did not fire once when the clock reached them" >&2; exit 1; }
+drive back 'wait 1000' >/dev/null
+
 # Sensors (Sensors.java, the test app's apksim://sensors): the device lists an emulator's sensors, each registered
 # listener gets a first event at once (an app awaiting one must not hang), at rest the accelerometer reads gravity on the
 # axis the rotation gives, and `sensor ...` changes what the listeners hear: light and proximity (on-change), the pose.

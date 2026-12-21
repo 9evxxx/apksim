@@ -150,7 +150,12 @@ the permission is granted or denied, as on a device. `scripts/permission-request
 `apksim://permissions`; a request in a test run: instrumentation-tests.md.
 Background work (`BackgroundWork`): started services run (and stop on stopSelf), JobScheduler jobs run once their
 delay passes (charging/idle ones wait for `jobs run ID`; WorkManager rides on this), alarms fire on the simulated clock
-(Robolectric's auto-schedule) and reach manifest receivers. `jobs [run ID]`, `services`, `alarms` list them.
+(Robolectric's auto-schedule) and reach manifest receivers. Those set for a time of day (RTC, RTC_WAKEUP,
+setAlarmClock) fire from Host's loop once `SimClock` reaches them, so within its 250 ms idle sleep
+(`TimeZones.ShadowSimAlarmManager.fireWallClockAlarms`; Robolectric posts them at their time since 1970 minus
+elapsedRealtime, decades ahead): `clock` makes them due, and a repeating one fires once for all the times it missed
+(`apksim://alarms`, `ci-smoke.sh`). `jobs [run ID]`, `services`, `alarms` list them; `alarms` and `dumpsys alarm` list
+only the Application's AlarmManager, as Robolectric keeps one list per context.
 Bound services (`BoundServices`, from `TestActivities.ShadowSimInstrumentation`'s bindService/unbindService, so in
 test runs and running instances alike): Robolectric never runs a service on bind and calls onServiceConnected with a
 registered binder, else with (null, null). For a service in the app's own manifest apksim binds as a device does: a

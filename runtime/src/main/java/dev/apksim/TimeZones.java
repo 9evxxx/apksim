@@ -100,6 +100,39 @@ final class TimeZones {
    */
   @Implements(android.app.AlarmManager.class)
   public static class ShadowSimAlarmManager extends ShadowAlarmManager {
+    /** A running instance's alarm managers, one per context that asked for the service: each keeps its own alarms. */
+    private static final java.util.List<ShadowSimAlarmManager> ALL = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    public ShadowSimAlarmManager() {
+      if (!TestActivities.testRun()) ALL.add(this);
+    }
+
+    /**
+     * Fires the alarms set for a time of day (RTC, RTC_WAKEUP, setAlarmClock) that the clock the app sees has reached,
+     * from Host's loop: a `clock` command makes them due, as setting the time does on a device. Robolectric posts every
+     * alarm at its time minus elapsedRealtime; one counted from 1970 was decades away and never fired.
+     */
+    static void fireWallClockAlarms() {
+      long now = SimClock.currentTimeMillis();
+      for (ShadowSimAlarmManager m : ALL) m.fireDue(now);
+    }
+
+    private void fireDue(long now) {
+      for (ScheduledAlarm a : getScheduledAlarms()) {
+        boolean wallClock = a.getType() == android.app.AlarmManager.RTC || a.getType() == android.app.AlarmManager.RTC_WAKEUP;
+        // The list is a copy: an alarm fired before this one may have cancelled it.
+        if (!wallClock || a.getTriggerAtMs() > now || !getScheduledAlarms().contains(a)) continue;
+        long missed = a.getIntervalMs() > 0 ? (now - a.getTriggerAtMs()) / a.getIntervalMs() : 0;
+        if (missed > 0 && a.operation != null) {
+          // AlarmManagerService delivers a repeating alarm once for all the times it missed: keep the last, due next turn.
+          super.set(a.getType(), a.getTriggerAtMs() + missed * a.getIntervalMs(), a.getWindowLengthMs(), a.getIntervalMs(),
+              a.operation, a.getWorkSource());
+        } else {
+          Crashes.app(() -> fireAlarm(a));
+        }
+      }
+    }
+
     @Implementation
     @Override
     protected void setTimeZone(String timeZone) {
