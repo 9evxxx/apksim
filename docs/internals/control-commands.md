@@ -153,9 +153,9 @@ delay passes (charging/idle ones wait for `jobs run ID`; WorkManager rides on th
 (Robolectric's auto-schedule) and reach manifest receivers. Those set for a time of day (RTC, RTC_WAKEUP,
 setAlarmClock) fire from Host's loop once `SimClock` reaches them, so within its 250 ms idle sleep
 (`TimeZones.ShadowSimAlarmManager.fireWallClockAlarms`; Robolectric posts them at their time since 1970 minus
-elapsedRealtime, decades ahead): `clock` makes them due, and a repeating one fires once for all the times it missed
-(`apksim://alarms`, `ci-smoke.sh`). `jobs [run ID]`, `services`, `alarms` list them; `alarms` and `dumpsys alarm` list
-only the Application's AlarmManager, as Robolectric keeps one list per context.
+elapsedRealtime, decades ahead): `clock` makes them due, earliest first, a repeating one fires once for all the times
+it missed, and `settle` waits for one due within its horizon (`apksim://alarms`, `ci-smoke.sh`). All contexts'
+AlarmManagers share one list (Robolectric keeps one each). `jobs [run ID]`, `services`, `alarms` list them.
 Bound services (`BoundServices`, from `TestActivities.ShadowSimInstrumentation`'s bindService/unbindService, so in
 test runs and running instances alike): Robolectric never runs a service on bind and calls onServiceConnected with a
 registered binder, else with (null, null). For a service in the app's own manifest apksim binds as a device does: a

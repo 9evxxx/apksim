@@ -8,6 +8,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowAlarmManager;
+import org.robolectric.util.ReflectionHelpers;
 
 /**
  * The device's time zone: `--timezone ZONE` (-Dapksim.timezone) at each setup, before the Application exists, and the
@@ -100,37 +101,71 @@ final class TimeZones {
    */
   @Implements(android.app.AlarmManager.class)
   public static class ShadowSimAlarmManager extends ShadowAlarmManager {
-    /** A running instance's alarm managers, one per context that asked for the service: each keeps its own alarms. */
-    private static final java.util.List<ShadowSimAlarmManager> ALL = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /**
+     * The first alarm manager of a running instance. The others (each context that asks for the service gets one) share
+     * its alarms: Robolectric keeps a list per manager, but an app's alarms are its own whichever context set them, so
+     * setting one again replaces it and any context can cancel it.
+     */
+    private static ShadowSimAlarmManager first;
 
     public ShadowSimAlarmManager() {
-      if (!TestActivities.testRun()) ALL.add(this);
+      if (TestActivities.testRun()) return;
+      synchronized (ShadowSimAlarmManager.class) {
+        if (first == null) first = this;
+        else ReflectionHelpers.setField(ShadowAlarmManager.class, this, "scheduledAlarms",
+            ReflectionHelpers.getField(first, "scheduledAlarms"));
+      }
     }
 
     /**
      * Fires the alarms set for a time of day (RTC, RTC_WAKEUP, setAlarmClock) that the clock the app sees has reached,
-     * from Host's loop: a `clock` command makes them due, as setting the time does on a device. Robolectric posts every
-     * alarm at its time minus elapsedRealtime; one counted from 1970 was decades away and never fired.
+     * earliest first, from Host's loop: a `clock` command makes them due, as setting the time does on a device.
+     * Robolectric posts every alarm at its time minus elapsedRealtime; one counted from 1970 was decades away and never
+     * fired.
      */
     static void fireWallClockAlarms() {
-      long now = SimClock.currentTimeMillis();
-      for (ShadowSimAlarmManager m : ALL) m.fireDue(now);
+      for (ScheduledAlarm a : wallClockAlarmsBy(SimClock.currentTimeMillis())) {
+        if (!first.getScheduledAlarms().contains(a)) continue;  // an alarm fired before this one cancelled it
+        ScheduledAlarm due = a;
+        long last = lastPassed(a.getType(), a.getTriggerAtMs(), a.getIntervalMs());
+        if (last != a.getTriggerAtMs()) {
+          first.reset(a, last);
+          for (ScheduledAlarm s : first.getScheduledAlarms()) if (s.operation == a.operation) due = s;
+        }
+        ScheduledAlarm fire = due;
+        Crashes.app(() -> first.fireAlarm(fire));
+      }
     }
 
-    private void fireDue(long now) {
-      for (ScheduledAlarm a : getScheduledAlarms()) {
-        boolean wallClock = a.getType() == android.app.AlarmManager.RTC || a.getType() == android.app.AlarmManager.RTC_WAKEUP;
-        // The list is a copy: an alarm fired before this one may have cancelled it.
-        if (!wallClock || a.getTriggerAtMs() > now || !getScheduledAlarms().contains(a)) continue;
-        long missed = a.getIntervalMs() > 0 ? (now - a.getTriggerAtMs()) / a.getIntervalMs() : 0;
-        if (missed > 0 && a.operation != null) {
-          // AlarmManagerService delivers a repeating alarm once for all the times it missed: keep the last, due next turn.
-          super.set(a.getType(), a.getTriggerAtMs() + missed * a.getIntervalMs(), a.getWindowLengthMs(), a.getIntervalMs(),
-              a.operation, a.getWorkSource());
-        } else {
-          Crashes.app(() -> fireAlarm(a));
-        }
-      }
+    /** Whether one of them is due within ms: `settle` waits for it, as for a message on the main looper. */
+    static boolean wallClockAlarmWithin(long ms) {
+      return !wallClockAlarmsBy(SimClock.currentTimeMillis() + ms).isEmpty();
+    }
+
+    private static java.util.List<ScheduledAlarm> wallClockAlarmsBy(long time) {
+      if (first == null) return java.util.List.of();
+      java.util.List<ScheduledAlarm> due = first.getScheduledAlarms();  // a copy, in no order
+      due.removeIf(a -> !wallClock(a.getType()) || a.getTriggerAtMs() > time);
+      java.util.Collections.sort(due);
+      return due;
+    }
+
+    private static boolean wallClock(int type) {
+      return type == android.app.AlarmManager.RTC || type == android.app.AlarmManager.RTC_WAKEUP;
+    }
+
+    private void reset(ScheduledAlarm a, long triggerAtMs) {
+      super.set(a.getType(), triggerAtMs, a.getWindowLengthMs(), a.getIntervalMs(), a.operation, a.getWorkSource());
+    }
+
+    /**
+     * The last of a repeating wall-clock alarm's times that has passed: AlarmManagerService delivers one alarm for all
+     * it missed. A start near 1970 ("now") would also be due at once in Robolectric's own schedule, and fire twice.
+     */
+    private static long lastPassed(int type, long triggerAtMs, long intervalMs) {
+      long late = SimClock.currentTimeMillis() - triggerAtMs;
+      if (TestActivities.testRun() || !wallClock(type) || intervalMs <= 0 || late < intervalMs) return triggerAtMs;
+      return triggerAtMs + late / intervalMs * intervalMs;
     }
 
     @Implementation
@@ -207,7 +242,7 @@ final class TimeZones {
     @Override
     protected void setRepeating(int type, long triggerAtMs, long intervalMs, android.app.PendingIntent operation) {
       checkLimit();
-      super.setRepeating(type, triggerAtMs, intervalMs, operation);
+      super.setRepeating(type, lastPassed(type, triggerAtMs, intervalMs), intervalMs, operation);
     }
 
     @Implementation
@@ -298,7 +333,7 @@ final class TimeZones {
     @Override
     protected void setInexactRepeating(int type, long triggerAtMs, long intervalMillis, android.app.PendingIntent operation) {
       checkLimit();
-      super.setInexactRepeating(type, triggerAtMs, intervalMillis, operation);
+      super.setInexactRepeating(type, lastPassed(type, triggerAtMs, intervalMillis), intervalMillis, operation);
     }
 
     @Implementation

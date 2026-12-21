@@ -883,7 +883,9 @@ public class Host {
     }
     if (!looper.isIdle()) return "the main looper has messages due";
     String due = dueMessage(SystemClock.uptimeMillis() + settle.horizonMs);
-    return due == null ? null : "a message is due: " + due;
+    if (due != null) return "a message is due: " + due;
+    return LazySystemServices.isLoaded("alarm") && TimeZones.ShadowSimAlarmManager.wallClockAlarmWithin(settle.horizonMs)
+        ? "an alarm is due" : null;
   }
 
   /**
