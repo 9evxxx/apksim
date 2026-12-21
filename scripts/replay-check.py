@@ -126,17 +126,18 @@ def launch(name, args, log, port=None, pre="", detach=True):
         raise SystemExit(f"{name}: no control port: " + read(logp)[-3000:])
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     at = 1 if args[:1] == ["replay"] else 0
-    if port is not None:
-        args = args[:at] + ["--control", str(PORT), "--control-bind", "0.0.0.0"] + args[at:]
+    cport = None if port is None else (PORT if port is True else int(port))
+    if cport is not None:
+        args = args[:at] + ["--control", str(cport), "--control-bind", "0.0.0.0"] + args[at:]
     quoted = " ".join("'" + x.replace("'", "'\\''") + "'" for x in args)
     script = f"{pre}exec apksim {quoted} > /work/{log} 2>&1"
     cmd = ["docker", "run", "--name", name, "--platform", a.platform, "-v", f"{a.out}:/work"]
-    if port is not None:
-        cmd += ["-p", f"127.0.0.1:{PORT}:{PORT}"]
+    if cport is not None:
+        cmd += ["-p", f"127.0.0.1:{cport}:{cport}"]
     cmd += ["--entrypoint", "bash", a.image, "-c", script]
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     procs.append(p)
-    return p, PORT if port is not None else None
+    return p, cport
 
 
 def finish(p, seconds=240):
@@ -212,6 +213,64 @@ def record(fport):
     check(any("greeting" in e["request"]["url"] or "api.apksim.test" in e["request"]["url"] for e in har), f"the fetch is in the HAR ({len(har)} entries)")
     print(f"  ..    {len(events)} input lines, {man['counts'].get('screenFrames')} frames, end screen {end[:8]}")
     return bundle, end
+
+
+def replay_isolation(bundle):
+    """Two concurrent replays from one checkpoint keep edits separate and leave the bundle intact (#1021)."""
+    print("== two replays from one checkpoint stay isolated")
+    t0 = time.time()
+    p1, port1 = launch("replaycheck-iso-1", ["replay", "--out", wpath(os.path.join(a.out, "iso-1")), "--headless",
+                                             "--network-trust", wpath(os.path.join(a.out, "fixture/cert.pem")),
+                                             wpath(bundle)], "iso-1.log", port=PORT)
+    p2, port2 = launch("replaycheck-iso-2", ["replay", "--out", wpath(os.path.join(a.out, "iso-2")), "--headless",
+                                             "--network-trust", wpath(os.path.join(a.out, "fixture/cert.pem")),
+                                             wpath(bundle)], "iso-2.log", port=PORT + 1)
+    d1 = Drive(port1, os.path.join(a.out, "iso-1.log"))
+    d2 = Drive(port2, os.path.join(a.out, "iso-2.log"))
+    for label, d in (("iso-1", d1), ("iso-2", d2)):
+        st = ""
+        for _ in range(600):
+            st = d("replay")
+            if re.match(r"replay: (matched|diverged|crashed)", st):
+                break
+            time.sleep(0.2)
+        check(st.startswith("replay: matched"), f"{label} matched: {st[:160]}")
+        check("Roman vacation" in d.texts(), f"{label} starts on Roman vacation")
+    print(f"  ..    two replays restored in {time.time() - t0:.1f} s")
+    # Mutate different SQLite rows in each concurrent replay, then switch tabs so Trips re-reads db.all() from disk.
+    d1.tap_text("Roman vacation")   # row 0 -> "Italian vacation"; "Tokyo weekend" unchanged
+    d2.tap_text("Tokyo weekend")    # row 1 -> "Roman vacation"; "Italian vacation" absent
+    for d in (d1, d2):
+        d("settle 3000")
+        d("tap 130 1690")  # Home
+        d("settle 3000")
+        d("tap 300 1690")  # Trips
+        d("settle 3000")
+    t1, t2 = d1.texts(), d2.texts()
+    check("Italian vacation" in t1 and "Tokyo weekend" in t1, f"iso-1 kept only its own SQLite edit: {t1[:6]}")
+    check("Roman vacation" in t2 and "Italian vacation" not in t2 and "Tokyo weekend" not in t2,
+          f"iso-2 kept only its own SQLite edit: {t2[:6]}")
+    d1("quit")
+    d2("quit")
+    finish(p1, 60)
+    finish(p2, 60)
+    # Replay the original bundle again and verify neither edit leaked into the checkpoint.
+    p3, port3 = launch("replaycheck-iso-3", ["replay", "--out", wpath(os.path.join(a.out, "iso-3")), "--headless",
+                                             "--network-trust", wpath(os.path.join(a.out, "fixture/cert.pem")),
+                                             wpath(bundle)], "iso-3.log", port=True)
+    d3 = Drive(port3, os.path.join(a.out, "iso-3.log"))
+    st3 = ""
+    for _ in range(600):
+        st3 = d3("replay")
+        if re.match(r"replay: (matched|diverged|crashed)", st3):
+            break
+        time.sleep(0.2)
+    check(st3.startswith("replay: matched"), f"iso-3 matched: {st3[:160]}")
+    t3 = d3.texts()
+    check("Roman vacation" in t3 and "Tokyo weekend" in t3 and "Italian vacation" not in t3,
+          f"original checkpoint intact after both replays: {t3[:6]}")
+    d3("quit")
+    finish(p3, 60)
 
 
 def replay_control(bundle, until=None):
@@ -732,6 +791,7 @@ def main():
             fixture.wait()
             fixture = None
         ra = replay_control(bundle)
+        replay_isolation(bundle)
         check(any(p["label"].startswith("before back") for p in ra.get("points", [])),
               "a point on the network screen (its fetch answered from the HAR) was compared")
         qa = ra.get("requests", {})
@@ -804,7 +864,7 @@ def main():
             if p.poll() is None:
                 p.kill()
         if a.image:
-            for n in ["rec", "replay-a", "takeover", "quiet", "zero", "past-end", "no-input", "undated",
+            for n in ["rec", "replay-a", "iso-1", "iso-2", "iso-3", "takeover", "quiet", "zero", "past-end", "no-input", "undated",
                       "replay-b", "replay-c", "replay-d", "crash", "replay-crash", "rec2", "signin-a", "signin-b", "signin-c", "signin-d"]:
                 subprocess.run(["docker", "rm", "-f", f"replaycheck-{n}"], capture_output=True)
     done()
