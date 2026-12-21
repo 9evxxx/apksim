@@ -22,7 +22,11 @@ apk="apksim-testapp-$version.apk"
 archive="$name.tar.gz"
 tmp=$(mktemp -d)
 keychain=
+restore_search_list=
 cleanup() {
+  if [[ -n "$restore_search_list" ]]; then
+    security list-keychains -d user -s ${original[@]+"${original[@]}"} || echo "Could not restore keychain search list" >&2
+  fi
   if [[ -n "${keychain:-}" ]]; then
     security delete-keychain "$keychain" || true
   fi
@@ -61,6 +65,14 @@ fi
 # codesign and notarytool, leaving the runner's login keychain alone.
 export -n MAC_CERTIFICATE MAC_CERTIFICATE_PASSWORD MAC_APPLE_ID MAC_APP_PASSWORD
 keychain="$tmp/signing.keychain-db"
+# codesign --keychain selects the identity, but it still needs the search
+# list to resolve the certificate chain. Save it before create-keychain.
+security list-keychains -d user > "$tmp/keychains"
+original=()
+while IFS= read -r line; do
+  [[ "$line" =~ ^[[:space:]]*\"(.*)\"[[:space:]]*$ ]] || exit 1
+  original+=("${BASH_REMATCH[1]}")
+done < "$tmp/keychains"
 password=$(openssl rand -hex 32)
 security create-keychain -p "$password" "$keychain"
 security set-keychain-settings -lut 7200 "$keychain"
@@ -69,6 +81,8 @@ printf %s "$MAC_CERTIFICATE" | base64 -D > "$tmp/identity.p12"
 security import "$tmp/identity.p12" -k "$keychain" -P "$MAC_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
 rm "$tmp/identity.p12"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+restore_search_list=1
+security list-keychains -d user -s "$keychain" ${original[@]+"${original[@]}"}
 identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application:/{print $2}')
 [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || { echo "expected one Developer ID Application identity" >&2; exit 1; }
 team=$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/.*Developer ID Application: .*\(([A-Z0-9]{10})\)".*/\1/p')
