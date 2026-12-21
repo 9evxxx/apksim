@@ -565,6 +565,20 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   the loader's Java, the fixture libraries or their tests change, always on `main`; not required): `setup.sh --no-train`
   with no SDK in sight, as release.yml's `package` job builds, then `native-loader-check.sh`. Its first runs here found
   the timerfd race native.md describes.
+
+  `.github/workflows/issue-claims.yml` runs [issue claims](../../CONTRIBUTING.md#claim-an-issue)
+  on new issue comments. One repository-wide `queue: max` group serializes commands so claims on
+  different issues share the outside contributor limit of three active tasks. A rerun cannot replay a claim. `scripts/issue-claims.mjs` reads the
+  current assignment and verifies changes. Only the repository owner can use `/unclaim @username`
+  to release someone else. The action compares the numeric GitHub account IDs on the event and
+  removes only the named login from the live assignee list.
+  Only default-branch code runs with issue write permission. A manual GitHub assignment bypasses
+  this queue, so maintainers should use the commands too. GitHub allows multiple manual assignees.
+  The board at `website/root/contribute/` shares the eligibility rule and reads the public issues
+  API without credentials. It drops stale results on errors, including rate limits. The assignment
+  coordinates contributors and does not restrict who can open a PR. `node --test scripts/issue-claims-check.mjs`
+  exercises queued requests, handoff and manual assignment races offline.
+
   `.github/workflows/outside-approval.yml`: sets the required `outside-approval` commit status
   (`scripts/outside-approval.py`, `--self-test` in the quick checks). GitHub's approval count cannot depend on the
   author, so the count stays 0 and this status passes when the author has write access, and otherwise once a
