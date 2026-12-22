@@ -224,3 +224,4 @@ com.google.android.support:wearable reads the crown through (below 1 it reports 
 See the fixture README for commands.
 `MeasureActivity` shows what Health Services' client is told (health-services.md).
 `CounterTile`, `ClockTile`, `BrokenTile` and `DeepTile` are its tiles (wear-tiles.md).
+`EagerTile` is one more, which asks for an update of itself in every request.
