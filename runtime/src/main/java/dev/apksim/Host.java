@@ -546,7 +546,7 @@ public class Host {
             Standby.spawnNextSoon();
             NativeMemory.start();
             String shot = System.getProperty("apksim.screenshot");
-            if (shot != null) saveFrame(shot, false);
+            if (shot != null) saveFrame(shot, false, false);
             if (Boolean.getBoolean("apksim.exitAfterFirstFrame")) {
               Timing.done();
               exit(0, "--exit-after-first-frame");
@@ -2991,13 +2991,23 @@ public class Host {
     return b.toString();
   }
 
-  private void saveFrame(String path, boolean display) throws Exception {
+  private void saveFrame(String path, boolean display, boolean raw) throws Exception {
+    boolean round = !raw && !display && Device.current().watch()
+        && app.getResources().getConfiguration().isScreenRound();
     flushRaster();
     Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
     try {
       hw.withLatestFrame(pixels -> {
         pixels.rewind();
-        bitmap.copyPixelsFromBuffer(pixels);
+        if (round) {
+          // The renderer owns the frame. Mask only the copy going to this PNG.
+          byte[] copy = new byte[w * h * 4];
+          pixels.get(copy);
+          FrameStream.roundMask(copy, w, h);
+          bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(copy));
+        } else {
+          bitmap.copyPixelsFromBuffer(pixels);
+        }
         pixels.rewind();
       });
       if (display && SimWindow.displayAvailable()) {
@@ -3289,15 +3299,18 @@ public class Host {
         return "pasted " + n + " characters";
       }
       case "shot" -> {
-        // shot FILE: the app's pixels; --display: as the display shows them (bars, keyboard); --skin: in the skin's frame.
-        boolean display = a.length > 2 && a[1].equals("--display");
-        boolean skinned = a.length > 2 && a[1].equals("--skin");
+        // Plain shots follow the watch display. --raw keeps the entire app framebuffer.
+        boolean raw = a.length > 1 && a[1].equals("--raw");
+        boolean display = a.length > 1 && a[1].equals("--display");
+        boolean skinned = a.length > 1 && a[1].equals("--skin");
+        boolean option = raw || display || skinned;
+        if (a.length != (option ? 3 : 2)) return "usage: shot [--raw|--display|--skin] FILE";
         if (skinned) {
           Skinning.Layout l = Skinning.layout(w, h, SkinShape.rotation);
           if (l == null) return "error: no skin (skin NAME, or --skin at launch)";
           saveSkinned(a[2], l);
         } else {
-          saveFrame(display ? a[2] : a[1], display);
+          saveFrame(option ? a[2] : a[1], display, raw);
         }
       }
       case "restart" -> {
