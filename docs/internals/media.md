@@ -13,6 +13,29 @@ compile-only org.webrtc signatures: never give a stub field an initializer, java
 for every app (startup, shadows) must not touch a class that references org.webrtc: APKs without libwebrtc then fail
 to start (NoClassDefFoundError). `VideoToolbox` holds the natives for both paths and references no APK library.
 `scripts/train.sh` trains on the test app, so a regression like that shows up there as a failed stage.
+
+On ImageReader surfaces, the direct framework post is followed by ShadowNativeSurface's listener filter.
+If the runtime lacks SurfaceNatives.nativeLockCanvas, an RGBA_8888 reader takes the software bitmap through
+the same bounded image queue as the fake camera. The reader keeps premultiplied RGBA bytes. A full queue
+or a concurrent close drops the incoming frame. SurfaceCanvasTest checks notification, pixels and queue reuse.
+
+A software producer can lock the Surface of a registered texture. `ShadowSimSurface` uses the buffer
+size or the view size, widens the dirty region to the full frame and publishes on unlock through `VideoSurfaces`.
+This lets Rive Android 11.10.0 draw through its Canvas fallback after its native EGL probe fails.
+View draws and bitmap copies pin the selected picture for the duration of the call. Hardware display lists and
+`Picture` recordings can still read the bitmap after draw returns. Keep the two latest distinct recorded frames
+pinned across producer updates, since HWUI can rasterize the preceding frame while the next is being recorded.
+Detaching drops the current and recorded references. When the producer replaces a busy or resized pool slot or
+releases the Surface, its retired bitmap is recycled after its last pin drops. A locked frame stays writable until
+unlock. A matching unlock after release intentionally discards the unfinished frame, for Java and JNI producers
+alike. The last posted picture remains visible until replaced or detached.
+
+A direct JNI worker can enter lock before layout or during teardown, even before its first frame. Rive queries
+the canvas width even if lock threw. Return a private 1x1 discard canvas in that case and recycle it on unlock.
+Java callers still get the normal exception when locking a released surface. `SurfaceCanvasTest` covers Java
+release, slow reads, resizing and deferred rasterization. It does not exercise the direct JNI late lock.
+Hardware canvas locks remain unsupported.
+
 Recorded video: `ShadowSimMediaCodec` lists `apksim.avc.decoder` (H.264) and `apksim.hevc.decoder` (HEVC Main/Main10),
 both on VideoToolbox, and `apksim.aac.decoder` / `apksim.mp3.decoder` on AudioToolbox (`native/audio.m`) in
 MediaCodecList, and registers each with Robolectric's MediaCodec under both its type and its name (players create
@@ -265,8 +288,8 @@ sweeping across every 2 s, frame number and time, a black triangle at the top; o
 onCaptureSequenceCompleted/Aborted as sequences end. Timestamps are SystemClock.elapsedRealtimeNanos, kept strictly
 increasing (the simulated clock may stand still in a test run): CameraX pairs Images with results by timestamp.
 Targets: an ImageReader's Surface (Robolectric's native Surface shadow names its reader) gets an Image from
-`ShadowSimImageReader` (a subclass of Robolectric's native ImageReader shadow; readers the camera never wrote to, HWUI's
-included, are Robolectric's): YUV_420_888 as a device's NV21-backed planes (Y, then U and V views of one interleaved
+`ShadowSimImageReader` (a subclass of Robolectric's native ImageReader shadow; readers fed by neither the camera nor the software
+Canvas fallback, including HWUI's, stay on Robolectric's native path): YUV_420_888 as a device's NV21-backed planes (Y, then U and V views of one interleaved
 buffer, pixel stride 2, direct ByteBuffers for native readers), JPEG, RGBA_8888, or PRIVATE without planes, under the
 reader's maxImages (a frame with no free buffer is dropped, as the camera stalls on a device). A TextureView's or
 SurfaceView's Surface gets a picture through `VideoSurfaces`, as video does. Orientation follows the device: an
@@ -274,6 +297,7 @@ ImageReader's buffer is the scene turned so that the rotation apps compute ((sen
 display) back) makes it upright; a TextureView shows the buffer as the camera's transform turns it (mirrored for the
 front camera) and CameraX's PreviewView corrects for the display with the view's transform, which `ShadowSimTextureView`
 now applies; a SurfaceView's buffer is composited with the display's rotation, so it shows the scene upright.
+
 Two framework gaps this needed: a Surface made from a SurfaceTexture had no native object, so `isValid()` was false and
 CameraX's SurfaceRequest refused the preview ("invalid surface"): `video.ShadowSimSurface` gives it a negative handle that
 no native code sees (every native Surface method answers for it), and answers for SurfaceNatives' JNI methods Robolectric's

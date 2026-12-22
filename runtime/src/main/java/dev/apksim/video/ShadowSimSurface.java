@@ -2,15 +2,20 @@ package dev.apksim.video;
 
 import static org.robolectric.util.reflector.Reflector.reflector;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.hardware.HardwareBuffer;
+import android.media.ImageReader;
 import android.os.Parcel;
 import android.view.Surface;
+import dev.apksim.camera.ShadowSimImageReader;
 import java.util.concurrent.atomic.AtomicLong;
+import org.robolectric.annotation.Filter;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.annotation.RealObject;
 import org.robolectric.shadows.ShadowNativeSurface;
 import org.robolectric.util.reflector.Direct;
 import org.robolectric.util.reflector.ForType;
@@ -28,6 +33,131 @@ import org.robolectric.util.reflector.Static;
 @Implements(value = Surface.class, minSdk = 26, isInAndroidSdk = false, callNativeMethodsByDefault = true)
 public class ShadowSimSurface extends ShadowNativeSurface {
   private static final AtomicLong NEXT = new AtomicLong();
+
+  @RealObject private Surface real;
+  private SurfaceTexture lockedTexture;
+  private ImageReader lockedReader;
+  private Canvas lockedCanvas;
+  private Bitmap lockedFrame;
+  private Bitmap[] frames;
+  private int next;
+
+  // Native renderers such as Rive fall back to drawing through Surface.lockCanvas when EGL
+  // is unavailable. Keep the posted image unchanged while the producer draws the next frame.
+  @Implementation
+  protected synchronized Canvas lockCanvas(Rect dirty) throws Surface.OutOfResourcesException {
+    if (lockedCanvas != null) throw new IllegalArgumentException("Surface was already locked");
+    SurfaceTexture texture = VideoSurfaces.textureOf(real);
+    boolean valid = texture != null && real.isValid();
+    int[] size = valid ? VideoSurfaces.bufferSize(texture) : null;
+    if (valid && size == null) size = VideoSurfaces.viewSize(texture);
+    // A native render thread can already be entering JNI when the UI thread releases the
+    // surface. Rive's Canvas fallback dereferences the result even when lockCanvas throws.
+    // Let that last frame finish offscreen. Never expose a stale buffer or revive the surface.
+    if ((size == null || size[1] <= 0) && nativeProducer() && (texture != null || frames != null || fromTexture())) {
+      if (dirty != null) dirty.set(0, 0, 1, 1);
+      lockedFrame = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+      lockedCanvas = new Canvas(lockedFrame);
+      return lockedCanvas;
+    }
+    if (texture == null) {
+      try {
+        return reflector(SurfaceReflector.class, real).lockCanvas(dirty);
+      } catch (UnsatisfiedLinkError missing) {
+        // Some native runtimes have no SurfaceNatives.nativeLockCanvas. Use the reader's
+        // existing RGBA queue so a notification always has real pixels behind it.
+        ImageReader reader = ShadowSimImageReader.rgbaReader(real);
+        if (reader == null || !real.isValid()) throw missing;
+        int w = reader.getWidth(), h = reader.getHeight();
+        if (dirty != null) dirty.set(0, 0, w, h);
+        lockedFrame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        lockedReader = reader;
+        lockedCanvas = new Canvas(lockedFrame);
+        return lockedCanvas;
+      }
+    }
+    if (!valid) throw new IllegalStateException("Surface has been released");
+    if (size == null || size[1] <= 0) throw new IllegalArgumentException("Surface has no size");
+    // A new buffer has no preserved pixels. Android allows widening the dirty rect to the whole surface.
+    // Rotate like SimEglRenderer: a full-size ARGB allocation per frame outruns native GC.
+    if (frames == null) frames = new Bitmap[3];
+    Bitmap frame = frames[next];
+    if (frame == null || frame.getWidth() != size[0] || frame.getHeight() != size[1]
+        || VideoSurfaces.inUse(frame)) {
+      Bitmap old = frame;
+      frames[next] = frame = Bitmap.createBitmap(size[0], size[1], Bitmap.Config.ARGB_8888);
+      if (old != null) VideoSurfaces.retire(old);
+    } else {
+      frame.eraseColor(0);
+    }
+    Canvas canvas = new Canvas(frame);
+    if (dirty != null) dirty.set(0, 0, size[0], size[1]);
+    lockedFrame = frame;
+    lockedTexture = texture;
+    lockedCanvas = canvas;
+    return canvas;
+  }
+
+  @Implementation
+  protected synchronized void unlockCanvasAndPost(Canvas canvas) {
+    if (lockedCanvas == null) {
+      if (VideoSurfaces.textureOf(real) != null) throw new IllegalStateException("Surface was not locked");
+      reflector(SurfaceReflector.class, real).unlockCanvasAndPost(canvas);
+      // The direct call bypassed ShadowNativeSurface's AFTER filter for ImageReader.
+      super.unlockCanvasAndPost(canvas);
+      return;
+    }
+    if (canvas != lockedCanvas) throw new IllegalArgumentException("Canvas was not locked by this surface");
+    canvas.setBitmap(null);
+    Bitmap frame = lockedFrame;
+    SurfaceTexture texture = lockedTexture;
+    lockedTexture = null;
+    lockedCanvas = null;
+    lockedFrame = null;
+    if (lockedReader != null) {
+      ImageReader reader = lockedReader;
+      lockedReader = null;
+      try {
+        if (real.isValid()) ShadowSimImageReader.postCanvas(reader, frame);
+      } finally {
+        frame.recycle();
+      }
+      return;
+    }
+    if (texture == null || frames == null) {
+      // JNI discard canvas or an outstanding lock whose pool was released.
+      frame.recycle();
+      return;
+    }
+    next = (next + 1) % frames.length;
+    if (real.isValid()) VideoSurfaces.publish(texture, frame);
+  }
+
+  @Override
+  @Filter(order = Filter.Order.AFTER)
+  protected synchronized void release() {
+    super.release();
+    if (frames == null) return;
+    for (Bitmap frame : frames) {
+      if (frame != null && frame != lockedFrame) VideoSurfaces.retire(frame);
+    }
+    frames = null;
+    next = 0;
+  }
+
+  // After detach, the registry no longer has the texture. Surface retains its original name.
+  private boolean fromTexture() {
+    String name = org.robolectric.util.ReflectionHelpers.getField(real, "mName");
+    return name != null && name.startsWith("android.graphics.SurfaceTexture@");
+  }
+
+  // A direct call from a JNI-attached worker ends at Surface.lockCanvas.
+  // Java callers must still see the normal released-surface exception.
+  private static boolean nativeProducer() {
+    return StackWalker.getInstance().walk(stack -> stack.reduce((first, last) -> last)
+        .map(frame -> frame.getClassName().equals("android.view.Surface") && frame.getMethodName().equals("lockCanvas"))
+        .orElse(false));
+  }
 
   private static boolean ours(long handle) {
     return handle < 0;
@@ -165,6 +295,12 @@ public class ShadowSimSurface extends ShadowNativeSurface {
 
   @ForType(Surface.class)
   interface SurfaceReflector {
+    @Direct
+    Canvas lockCanvas(Rect dirty) throws Surface.OutOfResourcesException;
+
+    @Direct
+    void unlockCanvasAndPost(Canvas canvas);
+
     @Static
     @Direct
     void nativeDestroy(long handle);

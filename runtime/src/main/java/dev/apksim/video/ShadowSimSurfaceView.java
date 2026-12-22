@@ -1,6 +1,5 @@
 package dev.apksim.video;
 
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
@@ -183,8 +182,8 @@ public class ShadowSimSurfaceView extends ShadowSurfaceView {
     // Laid out since the traversal's OnPreDrawListeners ran (Compose lays an AndroidView out in the window's draw): the
     // next traversal brings the surface up. On a device the view asks for one as it is attached (requestTransparentRegion).
     if (stale()) real.postInvalidateOnAnimation();
-    Bitmap picture = texture == null ? null : VideoSurfaces.picture(texture);
-    if (picture != null) canvas.drawBitmap(picture, null, new Rect(0, 0, real.getWidth(), real.getHeight()), FILTER);
+    VideoSurfaces.withPicture(texture, canvas, picture ->
+        canvas.drawBitmap(picture, null, new Rect(0, 0, real.getWidth(), real.getHeight()), FILTER));
   }
 
   /**
