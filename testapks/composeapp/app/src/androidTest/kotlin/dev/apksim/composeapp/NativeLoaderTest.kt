@@ -4,7 +4,10 @@ import android.graphics.SurfaceTexture
 import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.io.IOException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -299,6 +302,53 @@ class NativeLoaderTest {
   @Test fun aLibraryReadsItsOwnProcessInProc() = assertEquals("ok", libc("proc"))
 
   @Test fun filesAndSocketsTransferAsOnAndroid() = assertEquals("ok", libc("transfers"))
+
+  // What cpuinfo (ONNX Runtime, XNNPACK, PyTorch) reads as its library loads, and gives up without: the processors'
+  // lists in /sys and /proc/cpuinfo, through open, stdio, opendir and system calls (processorfixture.c; issue 1045).
+  @Test fun theProcessorsFilesAreThere() = assertEquals("ok", libc("processors"))
+
+  // Those and the others of /proc and /sys that a device has for any app, so that the next one missing shows here.
+  @Test fun theKernelsFilesAreThere() = assertEquals("ok", libc("kernelFiles"))
+
+  // The same files for Java code, saying the number of processors the runtime does. Linux's own files may list more
+  // than a container or a cpuset gives the process, and so do a Mac's with -XX:ActiveProcessorCount.
+  @Test fun javaReadsTheSameProcessors() {
+    val n = Runtime.getRuntime().availableProcessors()
+    val dir = File("/sys/devices/system/cpu")
+    val folders = dir.listFiles { f -> f.name.matches(Regex("cpu[0-9]+")) }.orEmpty().size
+    val blocks = File("/proc/cpuinfo").readLines().count { it.startsWith("processor\t") }
+    assertTrue("$folders folders, $blocks blocks, $n processors", folders >= n && blocks >= n)
+    assertEquals("/sys/devices/system/cpu/online", File(dir, "online").canonicalPath)
+    if (!mac) return
+    assertEquals(n, blocks)
+    fun list(count: Int) = if (count > 1) "0-${count - 1}" else "0"
+    val expected = mapOf("possible" to list(folders), "present" to list(folders), "online" to list(n))
+    for ((name, list) in expected) assertEquals(name, list, File(dir, name).readText().trim())
+  }
+
+  // An app may read them and no more. On a Mac they are files of the instance's own, where all of this once worked but writing.
+  @Test fun theProcessorsFilesCannotBeChanged() {
+    val dir = File("/sys/devices/system/cpu")
+    val online = File(dir, "online")
+    val text = online.readText()
+    val mine = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "online").also { it.delete() }
+    assertFalse(online.delete() || online.renameTo(mine) || File(dir, "apksim-probe").mkdir() || File(dir, "cpu0/topology").delete())
+    assertThrows(IOException::class.java) { File(dir, "apksim-probe").createNewFile() }
+    if (mac) {  // the Linux image's user may be root
+      assertThrows(IOException::class.java) { online.writeText("0") }
+      assertFalse(online.setWritable(true) || online.canWrite() || dir.canWrite())
+    }
+    assertEquals(text, online.readText())
+    java.nio.file.Files.copy(online.toPath(), mine.toPath())
+    assertEquals(text, mine.readText())
+    mine.delete()
+  }
+
+  // process_vm_readv and rt_sigprocmask as libunwind and Abseil use them, to ask whether an address can be read.
+  @Test fun aLibraryCanAskWhetherAnAddressIsReadable() = assertEquals("ok", libc("ownMemory"))
+
+  // nftw's struct stat (macOS) and FTW_ numbers (glibc).
+  @Test fun nftwAndFtwWalkAsAndroids() = assertEquals("ok", libc("walk"))
 
   // Overloaded natives bound by their long JNI names, one naming a nested class (LoaderFixture$Callback, spelled
   // _00024 in the symbol): the binder compared against an unescaped '$' and left it unbound (issue 813).
