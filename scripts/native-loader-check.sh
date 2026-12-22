@@ -30,6 +30,8 @@ run moved "$LOADER" -- --move-shared-data
 LC_ALL=fr_FR.UTF-8 run french "$LOADER#localeFunctionsAreAndroids,$LOADER#globAndOtherHostFunctionsAreAndroids"
 run skipped "$LOADER#aSkippedLibraryIsALinkErrorNamingItsEntry" -e skipLibrary true -- --skip-library pagefixtureskipped
 run fallthrough "$LOADER#theFallthroughSwitchBindsTheHostsFunctions" -- --jvm -Dapksim.nativeFallthrough=true
+# Descriptors that go between Java and native code: who closes them.
+run descriptors "dev.apksim.composeapp.DescriptorOwnershipTest"
 echo "== stack overflow"
 "$ROOT/scripts/native-overflow-check.sh" "$APP" "$TEST" || fail=1
 python3 - "$OUT" <<'EOF' || fail=1
