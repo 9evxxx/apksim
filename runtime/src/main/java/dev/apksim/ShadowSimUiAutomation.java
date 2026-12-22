@@ -505,6 +505,23 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     return new ParcelFileDescriptor[] {executeShellCommand(command), sink(), output(new byte[0])};
   }
 
+  /** Robolectric grants here without going through {@code shadowOf(app)}; telephony flags follow the grant (issue 955). */
+  @Implementation
+  @Override
+  protected void grantRuntimePermission(String packageName, String permission) {
+    super.grantRuntimePermission(packageName, permission);
+    PermissionGuards.syncTelephony(permission);
+  }
+
+  /**
+   * Robolectric leaves revoke to the real method, which does not update its granted set. A device revokes; so does
+   * this, and the telephony flags follow (issue 955).
+   */
+  @Implementation
+  protected void revokeRuntimePermission(String packageName, String permission) {
+    org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(permission);
+  }
+
   private static ParcelFileDescriptor output(byte[] bytes) {
     try {
       File f = File.createTempFile("uiautomation", ".out");  // java.io.tmpdir: this instance's scratch

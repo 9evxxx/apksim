@@ -148,7 +148,16 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - `Gaps`, `gaps-baseline.txt`: the gap tripwire, framework natives no shadow covers that were called (described under `InvokeDynamicSupport` below; `gaps` command, exit line).
 - `org.robolectric.shadows.ShadowContextWrapper` (apksim's copy of Robolectric 4.18.1's): `registerReceiver` remembers the
   Activity, Service or Application it was called on while the shared base context registers (`registering()`), for
-  `SystemLimits`. A copy, because every wrapper's shadow extends this class.
+  `SystemLimits`. A copy, because every wrapper's shadow extends this class. The four grant and deny overloads
+  (`grantPermissions(String...)`, `grantPermissions(int, int, String...)`, `denyPermissions(String...)`,
+  `denyPermissions(int, int, String...)`) also call `PermissionGuards.syncTelephony` when a telephony permission
+  changes, so a Robolectric upgrade that recopies this class must keep those four hooks.
+- `ShadowSimTelephony` reads private fields of Robolectric's telephony shadows by reflection so per-getter permission
+  rules never toggle Robolectric's shared static `readPhoneStatePermission` flag across threads: `ShadowTelephonyManager`
+  (`line1Number`, `meid`, `slotIndexToMeid`, `dataEnabled`, `isDataConnectionAllowed`, `isDataRoamingEnabled`,
+  `isTtyModeSupported`, `dataNetworkType`, `voiceNetworkType`, `networkType`, `callState`), `ShadowSubscriptionManager`
+  (`throwException`, `subscriptionList`), and `ShadowTelecomManager` (`accounts`). Re-check those field names at every
+  Robolectric upgrade (`PermissionGuardsTest`, `Target28Test`).
 - `org.robolectric.android.controller.ActivityController` (apksim's copy of Robolectric 4.18.1's, ahead of it on the
   class path), two changes. First, a configuration change that recreates an activity no longer calls `System.gc()`.
   Robolectric collects there after destroying the old activity (its activities share one base context, and
@@ -432,4 +441,9 @@ first call on the manager then crashed. The answers below were compared with an 
   with display motion ranges matching `Host` touch `MotionEvent` device IDs (`InputDeviceTest`); and
   `ShadowSimTelephony` (`TelephonyManager`, `TelecomManager`), `ShadowAnnouncedSmsManager.getSubscriptionId`, and a
   sticky `SIM_STATE_CHANGED = ABSENT` broadcast in `SystemBroadcasts` return consistent no-SIM answers
-  (`NoSimTelephonyTest`).
+  (`NoSimTelephonyTest`). Robolectric's telephony permission flags follow the real grant (issue 955,
+  `PermissionGuards`); `getLine1Number` checks READ_PHONE_NUMBERS, and `getOwnSelfManagedPhoneAccounts` MANAGE_OWN_CALLS.
+  Getters a device answers without READ_PHONE_STATE read the shadow fields directly, so they never flip the shared flag.
+  `getDataNetworkType` also accepts READ_BASIC_PHONE_STATE, `getCallState` needs no permission below target 31,
+  `getPhoneAccount` wants READ_PHONE_NUMBERS from target 31, and `placeCall` accepts CALL_PHONE or MANAGE_OWN_CALLS.
+  The flags are applied when a telephony shadow first loads, not at install.

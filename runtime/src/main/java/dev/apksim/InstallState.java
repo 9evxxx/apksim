@@ -251,6 +251,9 @@ final class InstallState {
       }
     }
     org.robolectric.Shadows.shadowOf(app).grantPermissions(permissions.toArray(new String[0]));
+    // Robolectric resets the telephony flags to granted between tests. Re-apply once a shadow has loaded; a no-op
+    // before that, so an app that never touches telephony does not initialize those classes.
+    PermissionGuards.syncTelephony();
   }
 
   /** The permissions the app asks for that an install grants: the normal ones, and with [runtime] (`adb install -g`) the runtime ones. */
