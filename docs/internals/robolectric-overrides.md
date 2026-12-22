@@ -150,6 +150,11 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - `org.robolectric.shadows.ShadowSimDisplayManagerGlobal` (host.md) is apksim's subclass, not a copy: it overrides
   `ShadowDisplayManagerGlobal.addDisplay` and `changeDisplay`. Check both still exist at a Robolectric upgrade (the
   `@Override`s fail the build).
+- `TimeZones.ShadowSimAlarmManager` subclasses `ShadowAlarmManager` and reflects on its private `scheduledAlarms` field
+  so every context's `AlarmManager` in a running instance shares the first manager's queue and `nextWallClockAt` can be
+  recomputed without copying it. Re-check that field name and type (`PriorityQueue<InternalScheduledAlarm>`, a
+  `Collection<? extends ScheduledAlarm>`) at every Robolectric upgrade: `ci-smoke.sh`'s `apksim://alarms` check
+  exercises it.
 - **Replaced shadows and the classes below them** (issue 898): an object has one shadow, of its own class or the
   nearest superclass with one, and a method is called on the shadow class of the class that declares it. So when
   `SimRunner` replaces the shadow of a class, Robolectric's shadows of its subclasses must be replaced too, with ones that
