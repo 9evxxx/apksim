@@ -99,21 +99,21 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
   @Implementation
   protected static boolean eglInitialize(EGLDisplay dpy, int[] major, int majorOffset, int[] minor, int minorOffset) {
     if (!on()) return ShadowEGL14.eglInitialize(dpy, major, majorOffset, minor, minorOffset);
-    try (Arena a = Arena.ofConfined()) {
-      MemorySegment ma = a.allocate(ValueLayout.JAVA_INT);
-      MemorySegment mi = a.allocate(ValueLayout.JAVA_INT);
-      boolean r = ok(Gl.call("eglInitialize", "IPPP", ptr(dpy), ma, mi));
-      if (major != null) major[majorOffset] = ma.get(ValueLayout.JAVA_INT, 0);
-      if (minor != null) minor[minorOffset] = mi.get(ValueLayout.JAVA_INT, 0);
-      return r;
-    }
+    int[] version = new int[2];
+    boolean r = Gl.initialize(ptr(dpy).address(), version);
+    if (major != null) major[majorOffset] = version[0];
+    if (minor != null) minor[minorOffset] = version[1];
+    return r;
   }
 
   @Implementation
   protected static boolean eglTerminate(EGLDisplay dpy) {
     if (!on()) return true;
-    if (dpy != null) EglWindow.closeAll(dpy.getNativeHandle());
-    return ok(Gl.call("eglTerminate", "IP", ptr(dpy)));
+    long display = ptr(dpy).address();
+    java.util.List<EglWindow> windows = EglWindow.on(display);
+    int ended = Gl.terminate(display);
+    if (ended == 2) EglWindow.closeAll(windows);
+    return ended != 0;
   }
 
   @Implementation

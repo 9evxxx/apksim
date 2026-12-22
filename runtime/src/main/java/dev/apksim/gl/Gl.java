@@ -54,31 +54,49 @@ public final class Gl {
     return o;
   }
 
+  /**
+   * The folder with a GLES library's two files (ANGLE's libEGL and libGLESv2 on a Mac), or null: {@code
+   * -Dapksim.gles.dir} or APKSIM_GLES_DIR, the runtime's own {@code gles} folder, then the Android SDK emulator's. Also
+   * what native code's EGL binds to (dev.apksim.NativeWindows); {@code --gles off} leaves both without one.
+   */
+  public static Path libraryDir() {
+    if ("false".equals(System.getProperty("apksim.gles"))) return null;
+    boolean mac = System.getProperty("os.name", "").toLowerCase().contains("mac");
+    List<Path> dirs = new ArrayList<>();
+    // The launcher passes both on every launch (empty when unset): a standby's own environment is an earlier launch's.
+    String explicit = System.getProperty("apksim.gles.dir", System.getenv("APKSIM_GLES_DIR"));
+    if (explicit != null && !explicit.isEmpty()) dirs.add(Path.of(explicit));
+    if (System.getProperty("apksim.runtime") != null) dirs.add(Path.of(System.getProperty("apksim.runtime"), "gles"));
+    for (String sdk : new String[] {System.getProperty("apksim.gles.sdk", System.getenv("ANDROID_HOME")),
+        System.getProperty("user.home") + (mac ? "/Library/Android/sdk" : "/Android/Sdk")}) {
+      if (sdk != null && !sdk.isEmpty()) dirs.add(Path.of(sdk, "emulator", "lib64", "gles_angle"));
+    }
+    for (Path d : dirs) {
+      if (Files.isRegularFile(d.resolve(mac ? "libEGL.dylib" : "libEGL.so"))
+          && Files.isRegularFile(d.resolve(mac ? "libGLESv2.dylib" : "libGLESv2.so"))) {
+        return d;
+      }
+    }
+    return null;
+  }
+
   private static boolean load() {
     boolean wanted = System.getProperty("apksim.instrument") != null || Boolean.getBoolean("apksim.gles");
     if (!wanted || "false".equals(System.getProperty("apksim.gles"))) return false;
     boolean mac = System.getProperty("os.name", "").toLowerCase().contains("mac");
-    List<Path> dirs = new ArrayList<>();
-    String explicit = System.getProperty("apksim.gles.dir", System.getenv("APKSIM_GLES_DIR"));
-    if (explicit != null) dirs.add(Path.of(explicit));
-    if (System.getProperty("apksim.runtime") != null) dirs.add(Path.of(System.getProperty("apksim.runtime"), "gles"));
-    for (String sdk : new String[] {System.getenv("ANDROID_HOME"), System.getenv("ANDROID_SDK_ROOT"),
-        System.getProperty("user.home") + (mac ? "/Library/Android/sdk" : "/Android/Sdk")}) {
-      if (sdk != null) dirs.add(Path.of(sdk, "emulator", "lib64", "gles_angle"));
-    }
     String eglName = mac ? "libEGL.dylib" : "libEGL.so";
     String glesName = mac ? "libGLESv2.dylib" : "libGLESv2.so";
     Arena global = Arena.global();
-    for (Path d : dirs) {
-      if (Files.isRegularFile(d.resolve(eglName)) && Files.isRegularFile(d.resolve(glesName))) {
-        try {
-          egl = SymbolLookup.libraryLookup(d.resolve(eglName), global);
-          gles = SymbolLookup.libraryLookup(d.resolve(glesName), global);
-          System.err.println("[apksim] GLES: " + d);
-          return true;
-        } catch (RuntimeException e) {
-          System.err.println("[apksim] GLES: could not load " + d + ": " + e);
-        }
+    Path d = libraryDir();
+    if (d != null) {
+      if (mac) Native.beforeAngle();
+      try {
+        egl = SymbolLookup.libraryLookup(d.resolve(eglName), global);
+        gles = SymbolLookup.libraryLookup(d.resolve(glesName), global);
+        System.err.println("[apksim] GLES: " + d);
+        return true;
+      } catch (RuntimeException e) {
+        System.err.println("[apksim] GLES: could not load " + d + ": " + e);
       }
     }
     if (!mac) {
@@ -101,9 +119,23 @@ public final class Gl {
     static {
       System.load(dev.apksim.HostOs.runtimeLib("libelfloader").toString());
     }
+    /** Loads the library, whose pthread key must be older than ANGLE's (jnigraphics.c, thread_ended). */
+    static void beforeAngle() {}
     static native void bind(long getString, long getProcAddress, int stubVersion);
     static native void lock();
     static native void unlock();
+    static native boolean initialize(long eglInitialize, long display, int[] version);
+    static native int terminate(long eglTerminate, long display);
+  }
+
+  /** eglInitialize, counted with native code's (jnigraphics.c): the display ends with the last {@link #terminate}. [version]: major, minor. */
+  static boolean initialize(long display, int[] version) {
+    return Native.initialize(egl.find("eglInitialize").orElseThrow().address(), display, version);
+  }
+
+  /** 0: failed, 1: others still use the display, 2: it ended, and its contexts and surfaces with it. */
+  static int terminate(long display) {
+    return Native.terminate(egl.find("eglTerminate").orElseThrow().address(), display);
   }
 
   static void current(long context) {

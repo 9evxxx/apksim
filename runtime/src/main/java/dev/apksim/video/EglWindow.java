@@ -11,6 +11,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,7 +70,8 @@ public final class EglWindow {
   public static void open(SurfaceTexture texture, long display, long config, boolean noAlpha, long handle, int[] size) {
     EglWindow w = new EglWindow(texture, display, config, noAlpha, handle, size);
     w.makePixels(handle);
-    WINDOWS.put(handle, w);
+    EglWindow gone = WINDOWS.put(handle, w);
+    if (gone != null) gone.free();  // closed with its display by now, unless that call failed or came between: its address is this one's
   }
 
   /** The pbuffer that surface [handle] stands for now: itself unless it is a window that was resized. */
@@ -103,10 +105,15 @@ public final class EglWindow {
     if (w.pbuffer != handle) w.destroy(w.pbuffer);
   }
 
-  /** [display] was terminated, and its surfaces with it. */
-  public static void closeAll(long display) {
-    for (EglWindow w : WINDOWS.values()) {
-      if (w.display == display && WINDOWS.remove(w.handle, w)) w.free();
+  /** The windows open on [display]: what {@link #closeAll} is to close if an eglTerminate ends it, and none made after that. */
+  public static List<EglWindow> on(long display) {
+    return WINDOWS.values().stream().filter(w -> w.display == display).toList();
+  }
+
+  /** The display of these [windows] ended, and its surfaces with it. An eglTerminate while others use the display ends nothing. */
+  public static void closeAll(List<EglWindow> windows) {
+    for (EglWindow w : windows) {
+      if (WINDOWS.remove(w.handle, w)) w.free();
     }
   }
 
@@ -128,7 +135,7 @@ public final class EglWindow {
     long read = current(EGL_READ);
     // glReadPixels reads the context's read surface, which the app may have made another one.
     if (read != draw && !makeCurrent(draw, draw)) return;
-    boolean opaque = noAlpha || (view instanceof SurfaceView s ? ShadowSimSurfaceView.opaque(s) : view.isOpaque());
+    boolean opaque = noAlpha || (view instanceof SurfaceView s ? !ShadowSimSurfaceView.translucent(s) : view.isOpaque());
     Bitmap picture = read(opaque);
     if (picture != null) VideoSurfaces.publish(texture, picture);
     int[] size = size(texture);
@@ -186,21 +193,11 @@ public final class EglWindow {
       MemorySegment.copy(top, 0, px, ValueLayout.JAVA_INT, up, width);
       MemorySegment.copy(bottom, 0, px, ValueLayout.JAVA_INT, down, width);
     }
-    Bitmap b = spare();
+    int slot = VideoSurfaces.spare(pool, next, width, height);
+    next = (slot + 1) % POOL;
+    Bitmap b = pool[slot];
     b.copyPixelsFromBuffer(pixels);
     return b;
-  }
-
-  /** A picture of the window's size that nobody reads. One still read, or of another size, is retired when its place is needed. */
-  private Bitmap spare() {
-    int slot = next;
-    for (int i = 0; i < POOL && pool[slot] != null && VideoSurfaces.inUse(pool[slot]); i++) slot = (slot + 1) % POOL;
-    next = (slot + 1) % POOL;
-    Bitmap old = pool[slot];
-    if (old != null && old.getWidth() == width && old.getHeight() == height && !VideoSurfaces.inUse(old)) return old;
-    pool[slot] = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-    if (old != null) VideoSurfaces.retire(old);
-    return pool[slot];
   }
 
   /** A row of GL's R, G, B, A bytes to the order a Bitmap holds here, with [alpha] added. */
