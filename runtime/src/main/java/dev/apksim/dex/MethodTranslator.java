@@ -2907,14 +2907,26 @@ final class MethodTranslator implements Opcodes {
         // Reflection with ART's access rules: a public member of a class that is not public is reachable. ArtAccess
         // swaps in an accessible copy of the member where ART would allow this class the call; the call itself stays
         // here, so a caller-sensitive target (Class.forName) still sees the app's class.
-        boolean ctor = "java/lang/reflect/Constructor".equals(ownerName);
+        boolean ctor = "java/lang/reflect/Constructor".equals(ownerName), method = "java/lang/reflect/Method".equals(ownerName);
         if (ctor) mv.visitInsn(ACONST_NULL);
         else load(s, rs[1], K_OBJ);
+        if (method) load(s, rs[2], K_OBJ);
         mv.visitLdcInsn(Type.getObjectType(owner));
-        String helper = ctor ? "constructor" : "java/lang/reflect/Method".equals(ownerName) ? "method"
-            : m.name().startsWith("set") ? "fieldWrite" : "fieldRead";
-        mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/dex/ArtAccess", helper,
-            "(L" + ownerName + ";Ljava/lang/Object;Ljava/lang/Class;)L" + ownerName + ";", false);
+        String helper = ctor ? "constructor" : method ? "method" : m.name().startsWith("set") ? "fieldWrite" : "fieldRead";
+        mv.visitMethodInsn(INVOKESTATIC, method ? "dev/apksim/JniNames" : "dev/apksim/dex/ArtAccess", helper,
+            "(L" + ownerName + ";Ljava/lang/Object;" + (method ? "[Ljava/lang/Object;" : "") + "Ljava/lang/Class;)L" + ownerName + ";", false);
+        if (method) {
+          // For loadClass with a JNI name the method that came back is one of JniNames', which takes other arguments.
+          mv.visitInsn(DUP);
+          loadArgs(s, rs, 1, m.params());
+          mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/JniNames", "arguments",
+              "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;", false);
+          load(s, rs[1], K_OBJ);
+          mv.visitInsn(SWAP);
+          call(INVOKEVIRTUAL, ownerName, m, false);
+          afterCall(i, m.ret());
+          return;
+        }
       }
       loadArgs(s, rs, 1, m.params());
       switch (kind) {
@@ -3182,12 +3194,14 @@ final class MethodTranslator implements Opcodes {
   /**
    * The method of {@code dev.apksim.JniNames} that makes this call when the class's name is spelled as in JNI, or null
    * for a call of anything but a class loader's {@code loadClass}. A super call that runs a method of the app's is that
-   * method's, which has the platform's call in it if there is one.
+   * method's, which has the platform's call in it if there is one. An interface's {@code loadClass} is one of these when
+   * its receiver turns out to be a class loader, which {@link #call} tests.
    */
   private String byJniName(int opcode, String ownerName, DexFile.MethodRef m) {
-    if (!"loadClass".equals(m.name()) || opcode != INVOKEVIRTUAL && opcode != INVOKESPECIAL) return null;
+    if (!"loadClass".equals(m.name()) || opcode != INVOKEVIRTUAL && opcode != INVOKESPECIAL && opcode != INVOKEINTERFACE) return null;
     boolean resolve = LOAD_CLASS_RESOLVE.equals(m.descriptor());
     if (!resolve && !LOAD_CLASS.equals(m.descriptor())) return null;
+    if (opcode == INVOKEINTERFACE) return resolve ? "loadProtected" : "load";
     boolean virtual = opcode == INVOKEVIRTUAL;
     String c = ownerName;
     for (int depth = 0; depth < 32; depth++) {
@@ -3200,6 +3214,18 @@ final class MethodTranslator implements Opcodes {
     return virtual && !resolve ? "load" : virtual || !resolve ? "loadProtected" : "loadInherited";
   }
 
+  /** Puts the receiver of a {@code loadClass} call on top of the stack, above the call's own operands. */
+  private void copyReceiver(boolean resolve) {
+    if (resolve) {
+      mv.visitInsn(DUP2_X1);
+      mv.visitInsn(POP2);
+      mv.visitInsn(DUP_X2);
+    } else {
+      mv.visitInsn(SWAP);
+      mv.visitInsn(DUP_X1);
+    }
+  }
+
   private void call(int opcode, String ownerName, DexFile.MethodRef m, boolean itf) {
     String byJniName = byJniName(opcode, ownerName, m);
     if (byJniName != null) {
@@ -3210,6 +3236,11 @@ final class MethodTranslator implements Opcodes {
       mv.visitInsn(resolve ? DUP2 : DUP);
       mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/JniNames", "is", resolve ? "(Ljava/lang/String;Z)Z" : "(Ljava/lang/String;)Z", false);
       mv.visitJumpInsn(IFEQ, own);
+      if (opcode == INVOKEINTERFACE) {
+        copyReceiver(resolve);
+        mv.visitTypeInsn(INSTANCEOF, "java/lang/ClassLoader");
+        mv.visitJumpInsn(IFEQ, own);
+      }
       mv.visitMethodInsn(INVOKESTATIC, "dev/apksim/JniNames", byJniName, "(Ljava/lang/ClassLoader;" + m.descriptor().substring(1), false);
       mv.visitJumpInsn(GOTO, done);
       mv.visitLabel(own);

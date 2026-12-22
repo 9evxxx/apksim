@@ -1,6 +1,8 @@
 package dev.apksim;
 
+import dev.apksim.dex.ArtAccess;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 /**
  * {@code ClassLoader.loadClass} for a name as JNI spells it ("a/b/C", "[I"). ART turns the name it is given into a
@@ -10,9 +12,9 @@ import java.lang.reflect.Method;
  * wrote reaches through {@code ClassLoader.loadClass}, so libcore's version of that method is here: Chromium's native
  * code (the embedded Cronet) asks a loader of its own for "internal/J/N" (issue 1067).
  *
- * <p>Native code comes by {@link ElfLoader}'s loadFromNative, Java code by the translator ({@code
+ * <p>Native code comes by the JNI bridges (native/jninames.h), Java code by the translator ({@code
  * MethodTranslator.byJniName}), which asks {@link #is} before each call of {@code loadClass} and leaves the call as it
- * was for any other name.
+ * was for any other name, and passes the Method of each {@code Method.invoke} through {@link #method}.
  */
 public final class JniNames {
   private JniNames() {}
@@ -36,23 +38,25 @@ public final class JniNames {
 
   /** {@code loader.loadClass(name, false)} for a JNI name, which {@code ClassLoader.loadClass(name)} comes to. */
   public static Class<?> loadProtected(ClassLoader loader, String name) throws ClassNotFoundException {
+    return loadProtected(loader, name, false);
+  }
+
+  /** As above, {@code resolve} as the caller has it: libcore's method does not read it, an override of the app's may. */
+  public static Class<?> loadProtected(ClassLoader loader, String name, boolean resolve) throws ClassNotFoundException {
     if (takesDots(loader)) {
       return Class.forName(name.replace('/', '.'), false, AppLoader.isCurrent(loader) ? ClassLoader.getSystemClassLoader() : loader);
     }
-    if (overrides(loader, PROTECTED)) return DexLoading.<Class<?>, ClassNotFoundException>call(Loads.LOAD_CLASS, loader, name, false);
-    return loadInherited(loader, name);
-  }
-
-  /** As above: the translator's calls with the second argument, which libcore's method does not read. */
-  public static Class<?> loadProtected(ClassLoader loader, String name, boolean resolve) throws ClassNotFoundException {
-    return loadProtected(loader, name);
+    if (overrides(loader, PROTECTED)) return DexLoading.<Class<?>, ClassNotFoundException>call(Loads.LOAD_CLASS, loader, name, resolve);
+    return loadInherited(loader, name, resolve);
   }
 
   /**
    * libcore's {@code ClassLoader.loadClass(name, resolve)} for a JNI name, what {@code super.loadClass} is to a loader:
-   * the class if it is loaded, else the parent's, else its own {@code findClass}, which gets the name as it came.
+   * the class if it is loaded, else the parent's, else its own {@code findClass}, which gets the name as it came. It
+   * does not read {@code resolve}, and asks the parent with false.
    */
-  public static Class<?> loadInherited(ClassLoader loader, String name) throws ClassNotFoundException {
+  public static Class<?> loadInherited(ClassLoader loader, String name, boolean resolve) throws ClassNotFoundException {
+    if (takesDots(loader)) return loadProtected(loader, name);  // native code's call: its findClass is the JDK's too
     String dots = name.replace('/', '.');
     Class<?> loaded = DexLoading.<Class<?>, RuntimeException>call(DexLoading.FIND_LOADED, loader, dots);
     if (loaded != null) return loaded;
@@ -62,10 +66,6 @@ public final class JniNames {
     } catch (ClassNotFoundException e) {
       return DexLoading.<Class<?>, ClassNotFoundException>call(DexLoading.FIND_CLASS, loader, name);
     }
-  }
-
-  public static Class<?> loadInherited(ClassLoader loader, String name, boolean resolve) throws ClassNotFoundException {
-    return loadInherited(loader, name);
   }
 
   /** The JDK's loaders and the runtime's: no code of the app's in them sees the name, which they know with dots. */
@@ -87,6 +87,49 @@ public final class JniNames {
       }
     }
     return false;
+  }
+
+  /**
+   * The method app code's {@code m.invoke(receiver, args)} runs: the one {@link ArtAccess} answers, or for a class
+   * loader's {@code loadClass} with a JNI name the method here, which gets {@link #arguments}. The call itself stays
+   * the app's, so what is thrown comes in an InvocationTargetException as ever.
+   */
+  public static Method method(Method m, Object receiver, Object[] args, Class<?> caller) {
+    Method open = ArtAccess.method(m, receiver, caller);
+    return receiver instanceof ClassLoader && open != null ? reflected(open, receiver, args) : open;
+  }
+
+  /** What {@code m}, from {@link #method}, takes for the app's {@code args}: {@code args}, or with the loader before them. */
+  public static Object[] arguments(Method m, Object receiver, Object[] args) {
+    if (!(receiver instanceof ClassLoader) || m == null || m.getDeclaringClass() != JniNames.class) return args;
+    return args.length == 1 ? new Object[] {receiver, args[0]} : new Object[] {receiver, args[0], args[1]};
+  }
+
+  /** A call the JDK would refuse ({@code m} is not accessible, the arguments are not its own) is left for it to refuse. */
+  private static Method reflected(Method m, Object receiver, Object[] args) {
+    if (!"loadClass".equals(m.getName()) || args == null || args.length == 0 || !(args[0] instanceof String name) || !is(name)
+        || Modifier.isStatic(m.getModifiers()) || m.getReturnType() != Class.class
+        || !m.getDeclaringClass().isInstance(receiver)) return m;
+    Class<?>[] parameters = m.getParameterTypes();
+    if (parameters.length != args.length || parameters[0] != String.class) return m;
+    boolean resolve = args.length == 2 && parameters[1] == boolean.class && args[1] instanceof Boolean;
+    if (args.length != 1 && !resolve) return m;
+    boolean open = Modifier.isPublic(m.getModifiers()) && Modifier.isPublic(m.getDeclaringClass().getModifiers());
+    if (!open && !ArtAccess.accessible(m)) return m;
+    return resolve ? Reflected.LOAD_PROTECTED : Reflected.LOAD;
+  }
+
+  private static final class Reflected {
+    static final Method LOAD, LOAD_PROTECTED;
+
+    static {
+      try {
+        LOAD = JniNames.class.getMethod("load", ClassLoader.class, String.class);
+        LOAD_PROTECTED = JniNames.class.getMethod("loadProtected", ClassLoader.class, String.class, boolean.class);
+      } catch (ReflectiveOperationException e) {
+        throw new ExceptionInInitializerError(e);
+      }
+    }
   }
 
   private static final class Loads {
