@@ -78,6 +78,7 @@ CHECKS = [
     ("droidsim engine, without the Android CLI", [sys.executable, "scripts/droidsim-engine-check.py", "--offline", DEBUG_APK]),
     ("Claude Code hooks", [sys.executable, "scripts/check-claude-hooks.py"]),
     ("Launch options", [sys.executable, "scripts/check-launch-options.py"]),
+    ("multiapp nodes parsers", ["scripts/multiapp-check.sh", "--parse-check"]),
     ("Native census", [sys.executable, "scripts/native-census.py"]),
     ("Bundle index", [sys.executable, "scripts/bundle-index-check.py"]),
     ("Coverage of changed lines", [sys.executable, "scripts/coverage-diff-check.py"]),
