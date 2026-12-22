@@ -215,6 +215,16 @@ public class Host {
     String shaders = System.getProperty("apksim.prewarmShaders");
     if (shaders != null) dev.apksim.gpu.ShaderProfile.start(shaders);
 
+    if (Boolean.getBoolean("apksim.experimental.gmsWearable")) {
+      try {
+        Class.forName("dev.apksim.WearablePilot", true, ClassLoader.getSystemClassLoader())
+            .getMethod("install", Application.class)
+            .invoke(null, app);
+      } catch (ReflectiveOperationException e) {
+        throw new IllegalStateException("Failed to install --experimental-gms-wearable pilot", e);
+      }
+    }
+
     boolean background = AppInfo.noActivity();
     // apksim replay BUNDLE (docs/replay.md): the checkpoint's stack instead of the start activity.
     Replay replay = Replay.load();

@@ -717,6 +717,10 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
       EXTRA+=("-Dapksim.record.format=$2"); shift 2 ;;
     --font-scale) EXTRA+=("-Dapksim.fontScale=$2"); shift 2 ;;
     --permissions) EXTRA+=("-Dapksim.permissions=$2"); shift 2 ;;
+    --experimental-gms-wearable)
+      EXP_JAR="$ROOT/work/experimental/gms-wearable.jar"
+      [[ -f "$EXP_JAR" ]] || { echo "[apksim] --experimental-gms-wearable: $EXP_JAR not built (run scripts/build.sh)" >&2; exit 2; }
+      EXTRA+=("-Dapksim.experimental.gmsWearable=true"); EXTRA_CP="${EXTRA_CP:+$EXTRA_CP:}$EXP_JAR"; APK_AOT_OFF=1; shift ;;
     # Device identity (DeviceIdentity.java): Build.getSerial(), a system feature (repeatable; NAME=false removes one),
     # any Build or Build.VERSION field (repeatable: MODEL=..., VERSION.RELEASE=...).
     --serial) EXTRA+=("-Dapksim.serial=$2"); shift 2 ;;
