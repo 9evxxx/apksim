@@ -275,6 +275,26 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `V1_8` with `JSRInlinerAdapter` + `COMPUTE_FRAMES` so JDK 24 CDS archives `javax.inject`, `junit`, `hamcrest`,
   `sqlite4java`, and `asm`. Re-copy and re-apply at every Robolectric upgrade.
 
+## Stand-ins for the JDK classes the framework calls
+
+On a device the framework and libcore's `sun.*` and `jdk.internal.*` are one boot class path. Here those are the JDK's,
+in packages java.base does not export, or gone from it: such a call throws IllegalAccessError or NoClassDefFoundError.
+No `--add-exports`: that would change every launch and the AOT cache, and open the JDK's internals to app code.
+
+- `ShadowSimSystemCleaner`: `android.system.SystemCleaner.cleaner()` (API 33) is one shared `java.lang.ref.Cleaner`,
+  made on the first call, with an `apksim-system-cleaner` daemon thread set up as the JDK's common cleaner's is (its
+  priority, no context class loader, no inherited thread-locals), whichever thread asks first. The framework's body
+  returns `jdk.internal.ref.CleanerFactory.cleaner()`, so the first call threw, and with it every library whose
+  uniffi-generated Kotlin bindings free their Rust objects through it (issue 1077, `SystemCleanerTest`). The
+  framework's own callers (`JobParameters`, `TaskSnapshotManager`, `CancellationSignalBeamer`) get the same cleaner.
+- Still throwing (issue 1078): `RecoverySystem.verifyPackage` (public API, `sun.security.pkcs`),
+  `libcore.icu.LocaleData` with `SimpleDateFormatData` and `DecimalFormatData` (hidden API, `sun.util.locale*`), and
+  `BaseDexClassLoader.getResources` with shared libraries (`sun.misc.CompoundEnumeration`, gone since JDK 9;
+  `DelegateLastClassLoader`'s own is shadowed). The internal classes the framework refers to:
+
+      jdeps --multi-release 21 --ignore-missing-deps -verbose:class -e '^(jdk\.internal|sun)\..*' \
+        work/lib/android-all-instrumented-*.jar
+
 ## Services Robolectric lacks
 
 The device-difference probe (docs/conformance.md) found 16 system services `getSystemService` gave null for, and getters
