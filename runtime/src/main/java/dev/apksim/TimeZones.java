@@ -160,7 +160,8 @@ final class TimeZones {
       if (next == Long.MAX_VALUE || SimClock.currentTimeMillis() < next) return;
       synchronized (LOCK) {
         ShadowSimAlarmManager manager = first;
-        if (manager == null) {
+        java.util.Collection<? extends ScheduledAlarm> alarms = sharedAlarms;
+        if (manager == null || alarms == null) {
           nextWallClockAt = Long.MAX_VALUE;
           return;
         }
@@ -168,16 +169,18 @@ final class TimeZones {
         if (nextWallClockAt == Long.MAX_VALUE || now < nextWallClockAt) return;
         try {
           for (ScheduledAlarm a : wallClockAlarmsByLocked(now)) {
-            if (!containsLocked(a)) continue;  // an alarm fired before this one cancelled it
-            ScheduledAlarm due = a;
-            long last = lastPassed(a.getType(), a.getTriggerAtMs(), a.getIntervalMs());
-            if (last != a.getTriggerAtMs()) {
-              manager.reset(a, last);
-              due = findReplacementLocked(a);
-              if (due == null) continue;
+            synchronized (alarms) {
+              if (!alarms.contains(a)) continue;  // cancelled or removed on a listener's executor thread
+              ScheduledAlarm due = a;
+              long last = lastPassed(a.getType(), a.getTriggerAtMs(), a.getIntervalMs());
+              if (last != a.getTriggerAtMs()) {
+                manager.reset(a, last);
+                due = findReplacementLocked(a);
+                if (due == null || !alarms.contains(due)) continue;
+              }
+              ScheduledAlarm fire = due;
+              Crashes.app(() -> manager.fireAlarm(fire));
             }
-            ScheduledAlarm fire = due;
-            Crashes.app(() -> manager.fireAlarm(fire));
           }
         } finally {
           recomputeNextWallClockLocked();
@@ -210,14 +213,6 @@ final class TimeZones {
       }
       java.util.Collections.sort(due);
       return due;
-    }
-
-    private static boolean containsLocked(ScheduledAlarm alarm) {
-      java.util.Collection<? extends ScheduledAlarm> alarms = sharedAlarms;
-      if (alarms == null) return false;
-      synchronized (alarms) {
-        return alarms.contains(alarm);
-      }
     }
 
     private static ScheduledAlarm findReplacementLocked(ScheduledAlarm a) {
