@@ -34,6 +34,8 @@
 #include "native_census.h"
 
 void *net_lookup(const char *name);
+void *aaudio_lookup(const char *name);
+int aaudio_enabled(void);
 void *events_lookup(const char *name);
 ssize_t events_read(int fd, void *buf, size_t n);
 ssize_t events_write(int fd, const void *buf, size_t n);
@@ -1413,11 +1415,15 @@ static long s_syscall(long n, long a, long b, long c, long d, long e, long f) {
 }
 static int s_prctl(int o, long a, long b, long c, long d) { return o == 15 ? 0 : (errno = EINVAL, -1); }
 static int s_system_property_get(const char *n, char *v) {
+  if (n && v && !strcmp(n, "ro.build.version.sdk") && aaudio_enabled()) {
+    strcpy(v, "37");
+    return 2;
+  }
   if (v) v[0] = 0;
   return 0;
 }
-// No property has a value (__system_property_get above answers ""), so none is found, as on Linux's shim. The
-// readers take the NULL a caller should not pass them.
+// Only __system_property_get exposes the optional SDK override. Property handles are unsupported, as on Linux.
+// The readers take the NULL a caller should not pass them.
 static const void *s_system_property_find(const char *n) { return NULL; }
 static void s_system_property_read_callback(const void *pi, void (*cb)(void *, const char *, const char *, uint32_t), void *cookie) {}
 static int s_system_property_read(const void *pi, char *name, char *value) {
@@ -1848,6 +1854,8 @@ void *bionic_lookup(const char *name) {
   a_stdout = stdout;
   a_stderr = stderr;
   pthread_once(&abort_once, install_abort_handler);
+  void *audio = aaudio_lookup(name);
+  if (audio) return audio;
   void *net = net_lookup(name);
   if (net) return net;
   void *events = events_lookup(name);
