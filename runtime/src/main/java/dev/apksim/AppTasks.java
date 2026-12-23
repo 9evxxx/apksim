@@ -6,6 +6,7 @@ import android.app.IAppTask;
 import android.app.IApplicationThread;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Rect;
 import android.os.Binder;
 import android.os.Bundle;
@@ -70,6 +71,16 @@ final class AppTasks {
   /** The task the activity being made was asked to start in ({@link #start}), or null. Main thread. */
   private static Integer starting;
 
+  /**
+   * The intent the task was started with and its activity's class (an alias's target), as Task.intent and realActivity.
+   * They stay for the task's life: when that activity has finished, when another intent was delivered to it, and when a
+   * clear-task start replaced it (a sign-in screen's start of the home screen). ActivityStarter calls Task.setIntent in
+   * the last two cases, but that keeps the intent a task has (AOSP 13 and 16), unless its activity has
+   * relinquishTaskIdentity, which is not simulated. Guarded by AppTasks.class.
+   */
+  private static Intent base;
+  private static String baseClass;
+
   /** Set while activities are rebuilt in the task they had (the process-death command): no new task for them. Main thread. */
   private static boolean rebuilding;
 
@@ -102,6 +113,12 @@ final class AppTasks {
       if (BY_RECORD.containsKey(record)) return;  // recreated: the same record, the same task
       alive |= starting != null && starting == current;
       if (started && !alive) current++;
+      if (!started || !alive) {
+        // The field, as an app's getIntent may be an override that needs its onCreate, which has not run.
+        Intent own = ReflectionHelpers.getField(a, "mIntent");
+        base = own == null ? null : new Intent(own);
+        baseClass = a.getClass().getName();
+      }
       started = true;
       BY_RECORD.put(record, current);
     }
@@ -124,6 +141,29 @@ final class AppTasks {
     synchronized (AppTasks.class) {
       if (task == null) REQUESTED.remove(intent); else REQUESTED.put(intent, task);
     }
+  }
+
+  /**
+   * Whether a start of a standard or singleTop activity ({@code info}) only brings the task to the front, as the
+   * launcher's intent does for a running app: NEW_TASK, and the intent the task was started with. No activity is made,
+   * and none gets the intent, whose extras are lost (AOSP 16: ActivityStarter.complyActivityFlags and
+   * Task.isSameIntentFilter, which compares neither extras nor flags). A different intent for the same activity makes a
+   * new one on top; a singleTop one that is on top gets it, which the caller checks first.
+   */
+  static synchronized boolean bringsToFront(Intent intent, String className, ActivityInfo info) {
+    if (info.launchMode > ActivityInfo.LAUNCH_SINGLE_TOP) return false;
+    // documentLaunchMode intoExisting and always add NEW_DOCUMENT (and MULTIPLE_TASK) to every start (AOSP 16,
+    // ActivityStarter.adjustLaunchFlagsToDocumentMode), so the launcher's makes a new activity or finds its document.
+    if (info.documentLaunchMode == ActivityInfo.DOCUMENT_LAUNCH_INTO_EXISTING
+        || info.documentLaunchMode == ActivityInfo.DOCUMENT_LAUNCH_ALWAYS) return false;
+    int other = Intent.FLAG_ACTIVITY_MULTIPLE_TASK | Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_CLEAR_TASK
+        | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT;
+    if ((intent.getFlags() & (Intent.FLAG_ACTIVITY_NEW_TASK | other)) != Intent.FLAG_ACTIVITY_NEW_TASK) return false;
+    Integer task = REQUESTED.get(intent);
+    if (task == null || task != current || base == null || !className.equals(baseClass)) return false;
+    Intent same = new Intent(intent).setComponent(base.getComponent());
+    if (same.getSelector() == null) same.setPackage(base.getPackage());
+    return same.filterEquals(base);
   }
 
   /** Makes, with {@code make}, the activity that {@code intent} starts: it goes to the task settled when the app asked. Main thread. */
@@ -150,6 +190,7 @@ final class AppTasks {
   static synchronized void reset() {
     current = FIRST;
     started = false;
+    base = null;
     BY_RECORD.clear();
     REQUESTED.clear();
     REMOVED.clear();
