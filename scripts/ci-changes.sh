@@ -9,7 +9,7 @@
 #   natives, CI's own check scripts or Python tools: the gate launches the anchor's test app). Else no Mac runner.
 #   (scripts/relocate-libs.java is no tool: build.sh makes work/runtime/lib with it.)
 # - arm64: on pull requests, what can differ on arm64 Linux (natives, Libc's flags, the image, the Gradle build, the Linux build
-#   action, the native fixtures) and the scripts its jobs run; on main, every code change runs arm64.
+#   action, the native and Flutter fixtures) and the scripts its jobs run; on main, every code change runs arm64.
 # - loader: on pull requests, what the Mac's ELF loader and bionic shim are made of and tested with (native/, the
 #   Java beside them, android.system.Os's calls, the fixture libraries and their tests), MediaCodec's encoders and the SAX parser; on main, every code change runs `mac-native`.
 # - affected: on pull requests, what scripts/affected-check.py exercises: the selection scripts, instrument.py and what it
@@ -19,6 +19,10 @@
 # - cpu: on pull requests, what most of a test run's CPU goes to (the DEX translator, class loading and its caches, the
 #   framework jar, the Robolectric copies, the test runner, the image's recipe) and the gate itself: `test-cpu-gate`, which is
 #   advisory, runs for those; on main, every code change runs it.
+# - flutter: on pull requests, what scripts/flutter-check.py's cases reach: native code, the Java beside it, surfaces and
+#   GL, frames, input and text, the nodes a view publishes, recordings, the CA folder, the control commands they use
+#   (`open`, `rotate`, `clipboard`, `ui`...); the Flutter fixture, the check and the scripts that run it; on main, every
+#   code change runs it.
 # - app: whether the test app's own sources changed (what `changed-lines` reports on).
 # - image: on pull requests, which of the release images release.yml builds and checks. `true`: both, for how they are
 #   built, loaded, checked and promoted (docker/Dockerfile, but not docker/scripts.list: a script more, like a change to one
@@ -31,7 +35,7 @@
 #                                                actions: read for main's; GREEN_BASE=SHA in place of asking)
 #   scripts/ci-changes.sh --files < LIST        (prints them for a pull request that changed the files on stdin)
 set -euo pipefail
-code=true startup=true arm64=true loader=true affected=true cpu=true app=true image=true package=true
+code=true startup=true arm64=true loader=true affected=true cpu=true flutter=true app=true image=true package=true
 files="" pr="" base=""
 if [[ "$1" == --files ]]; then
   files="$(cat)" pr=1
@@ -54,10 +58,11 @@ else
 fi
 docs='(\.md|\.txt)$|^docs/|^\.claude/|^website/|^scripts/docs-site\.py$|^\.github/workflows/docs\.yml$|^(LICENSE|NOTICE)(\.md|\.txt)?$'
 linux_only='^(testapks/|wear-tile-host/|docker/|native/linux/|packaging/|\.github/actions/|\.github/workflows/(ci|release|corpus|main-commits|retry-hosted-runner|throughput|visual-diff)\.yml$|scripts/hooks/|scripts/jdi/|scripts/native-tmpfile-check\.c$)|^scripts/[^/]+\.(py|java|json)$|^scripts/(ci-[a-z-]+|docker-build|build-tile-host|check-[a-z0-9-]+|[a-z0-9-]+-check)\.sh$'
-arm='^(native/|runtime/src/main/java/dev/apksim/Libc\.java$|docker/Dockerfile$|build\.gradle\.kts$|settings\.gradle|gradle/|\.github/actions/linux-build/|testapks/(loader|bitmap|media|fd)-fixture/|scripts/((docker-build|ci-(smoke|lanes|load-image|builder|class-apks))\.sh|ci-fetch-artifact\.py)$)'
+arm='^(native/|runtime/src/main/java/dev/apksim/Libc\.java$|docker/Dockerfile$|build\.gradle\.kts$|settings\.gradle|gradle/|\.github/actions/linux-build/|testapks/(loader|bitmap|media|fd|flutter)-fixture/|scripts/((docker-build|ci-(smoke|lanes|load-image|builder|class-apks|flutter-apk))\.sh|(ci-fetch-artifact|flutter-check)\.py)$)'
 loader_re='^(apksim$|native/[^/]+$|scripts/((build-native|prepare-runtime|setup|native-loader-check|native-overflow-check|gl-cache-check)\.sh|native-tmpfile-check\.c|gl-cache-check\.m|(instrument|canvas-check|ctl|native-census|native-stubs-check|so-imports)\.py)$|runtime/src/main/java/dev/apksim/(AdbLog|AppLoader|Descriptors|DexLoading|ElfLoader|Errnos|FastNativeLoader|FileAttributes|JniNames|Libc|LocalSockets|Native[A-Za-z]*|Os(Files|Memory)|RemoteFds|ReplacedClasses|ShadowSim(Parcel|Process|SharedMemory|StatFs)|SystemLoader|DevicePaths|Crashes|SimWindow|Restarts|Main|net/DeviceCa|gl/(Gl|ShadowSimEGL14))\.java$|runtime/src/main/java/dev/apksim/video/(SimAudio|SimEncoder|H264Encoder|InputSurface|ShadowSimMediaCodec|EglWindow|VideoSurfaces|SurfaceTarget|GraphicFrame|PicturePool|ShadowSim(Surface|SurfaceTexture|HardwareBuffer))\.java$|testapks/(loader|bitmap|fd)-fixture/|testapks/composeapp/plugin/src/main/jniLibs/|testapks/composeapp/app/src/main/(jniLibs/|assets/loader-fixture/|kotlin/.*/(Loader|OnLoad|OnLoadDeps|DepJava|Page|Bitmap|Fd|Egl|Inotify|Code|Fortify|Missing|Raw)Fixtures?\.kt$)|testapks/composeapp/app/src/androidTest/kotlin/.*/(Native[A-Za-z]*|Gles|DexLoading|DescriptorOwnership|FrameworkNatives|ProcFiles|CaFolder|Inotify|MediaCodecs|Os(Files|Memory|Descriptors)|XmlSax)Test\.kt$|\.github/workflows/ci\.yml$)'
 affected_re='^(scripts/(affected[a-z-]*|instrument|accounting|capacity|coverage|subsystem-audit|suites|suitetimes|workers)\.py$|runtime/src/main/java/(dev/apksim/(Instrument|ResourceHits|ClassCache|dex/(Probes|Coverage|ClassTranslator))|org/robolectric/res/android/CppAssetManager2)\.java$|testapks/composeapp/(gradlew$|[^/]+\.(kts|properties)$|gradle/|app/[^/]+\.(kts|pro)$|app/src/main/kotlin/dev/apksim/composeapp/(NullBindingService|MainActivity)\.kt$|app/src/androidTest/)|\.github/workflows/ci\.yml$)'
 cpu_re='^(docker/Dockerfile$|build\.gradle\.kts$|scripts/(test-cpu-gate[^/]*|train\.sh|instrument\.py)$|runtime/src/main/java/(org/robolectric/|dev/apksim/(dex/|(AppClasses|ApkCache|ClassCache|DexLoading|FrameworkFlattener|Instrument)\.java$)))'
+flutter_re='^(apksim$|native/(linux/|[^/]+\.[ch]$)|docker/Dockerfile$|build\.gradle\.kts$|\.github/actions/linux-build/|testapks/flutter-fixture/|scripts/(flutter-check\.py|docker-build\.sh|ci-(smoke|lanes|leg|load-image|flutter-apk)\.sh)$|runtime/src/main/java/(org/robolectric/shadows/|dev/apksim/((gl|gpu|video)/|(AccessibleWindows|AdbLog|AppLoader|Control|Descriptors|DeviceControls|DevicePaths|ElfLoader|Errnos|FastNativeLoader|FileAttributes|FlightRecorder|Host|HwRenderer|Inspect|InspectTree|JniNames|LateTrees|Libc|Native[A-Za-z]*|Nodes|Os(Files|Memory)|ReplacedClasses|Replay|ScreenReader|Secrets|Selector|ShadowDeviceKeyCharacterMap|ShadowSim(DisplayEventReceiver|InputMethodManager|KeyEvent|MotionEvent|SharedMemory|ViewRootImpl|WindowMetricsController)|SlotDevice|SoftKeyboard|SysFiles|SystemBars|SystemLoader|UserCaTrust|ViewTree|WaitUntil|camera/ShadowSimImageReader|net/DeviceCa)\.java$))|\.github/workflows/ci\.yml$)'
 image_re='^(\.github/workflows/release\.yml|docker/Dockerfile|scripts/(docker-build\.sh|ci-(builder|class-apks|load-image)\.sh|ci-fetch-artifact\.py|promote-release\.py|throughput\.py))$|^\.github/actions/linux-build/'
 compat_re='^scripts/(compat-stubs\.tsv|(compat|compat-check|so-imports|subsystem-audit)\.py)$'
 package_re='^(\.github/workflows/release\.yml|scripts/(package-release|shipped-scripts-check|notarize-release|release-local|setup|train|jdk|use|gles)\.sh|apksim|install\.sh|scripts/(ctl|drive|instrument|throughput|affected|accounting|suites|suitetimes|workers|coverage|snapshot|crawl|crawl-select|pr-evidence|device-profile|replay-adb|mcp|sign-macos|sign-macos-check|promote-release)\.py)$|^packaging/'
@@ -72,9 +77,10 @@ if [[ -n "$files" ]]; then
     has "$loader_re" || loader=false
     has "$affected_re" || affected=false
     has "$cpu_re" || cpu=false
+    has "$flutter_re" || flutter=false
     has "$package_re" || has "$compat_re" || package=false
     if ! has "$image_re"; then if has "$compat_re"; then image=compat; else image=false; fi; fi
   fi
 fi
 [[ -z "$base" ]] || echo "compared with $base, the last commit of main whose run passed" >&2
-for o in code startup arm64 loader affected cpu app image package; do echo "$o=${!o}"; done | tee -a "${GITHUB_OUTPUT:-/dev/null}"
+for o in code startup arm64 loader affected cpu flutter app image package; do echo "$o=${!o}"; done | tee -a "${GITHUB_OUTPUT:-/dev/null}"
