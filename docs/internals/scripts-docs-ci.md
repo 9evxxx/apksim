@@ -631,7 +631,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   (`scripts/run-quick-checks.py -j 4`) runs after it: add an image-free check to `CHECKS` there, not as a step in
   `ci.yml`. `instrument-check.py` and `capacity-check.py` have a runner to themselves (`instrument-checks`, after
   `changes`): they check which processes run at once, which other checks beside them change. `minified`, beside `build`,
-  makes the test app's R8 build and the Wear app, and `linux-minified` runs the checks that read them. Then the `linux` legs, `app`,
+  makes the test app's R8 build and the Wear app, and `linux-minified` runs the checks that read them, then `share`. Then the `linux` legs, `app`,
   `timing`, `serve`, `replay`, `crawl`, `sweep`, `suites`, `options` and `tools`: what each runs is in
   `scripts/ci-leg.sh`, which runs one on any machine with Docker (`scripts/ci-leg.sh replay`). `affected` runs beside
   them when a change can reach it (all runs on `main`). `linux-smoke`, the required check, passes when `changes`,
@@ -765,7 +765,9 @@ What was changed, and what keeps it short:
   minutes, before any leg could start: R8 alone 2.5, and the release lint Gradle runs beside it 2 more. The debug apps take
   1.5 after a change of the app's sources (4 cores, Gradle's own cache filled). So the R8 build is a job of its own
   beside `build` (`minified`: 5.2 minutes on its first run), without the lint; its cache key leaves out `src/androidTest`,
-  which it does not contain. Only `linux-minified` waits for it, a leg with half a minute of checks.
+  which it does not contain. Only `linux-minified` waits for it, a leg with half a minute of checks, and then `share`'s
+  45 s, which must run alone: after `timing`'s 165 s they made that leg the longest (4.0 minutes at the median of 11 runs;
+  the next, `serve`, 3.5).
 - **Nine legs of about the same length.** The longest decides. On GitHub six had 184 to 210 s of checks each; nine had
   102 to 196 on their first run, after which the bisect part moved from `replay`, the longest, beside the sweep. Each
   leg also spends about 45 s on its runner's start and on fetching the image, and takes one of the 20 places, so a new

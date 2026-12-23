@@ -353,7 +353,7 @@ jobs:
         run: python3 scripts/affected-check.py --image apksim:ci --broken "$RUNNER_TEMP/broken"
 
   # The leg that reads the R8 build and the Wear app (half a minute of checks): a job of its own, so that no other leg
-  # waits for them.
+  # waits for them. Then `share`, which reads neither: it must run alone, and here there is room for its 45 s.
   linux-minified:
     needs: [build, minified]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.minified.result == 'success' && needs.build.outputs.code != 'false' }}
@@ -377,7 +377,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci-load-image.sh --artifact image
-      - name: Checks (minified)
+      - name: Checks (minified, wear, share)
         env:
           SHIPPED_IMAGE: apksim:shipped
         run: |
@@ -392,6 +392,8 @@ jobs:
             smoke/*/*.log
             smoke/wear/wear*/**
             smoke/wear/health-services/*.log
+            smoke/share/serve*-sessions/**
+            smoke/share/serve*-hs_err/**
 
   # The required check (the ruleset names it): passes when `changes` (with the privacy check) passed and, for a code
   # change, both builds, instrument-checks, quick-checks and every leg did. `affected` may be skipped when the change

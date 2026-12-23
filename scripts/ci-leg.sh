@@ -22,7 +22,7 @@ wear() { smoke wear; }
 leg() {
   case "$1" in
     app) smoke app; tests observer ;;
-    timing) smoke timing; smoke share ;;
+    timing) smoke timing ;;
     serve) smoke serve ;;
     replay) smoke replay ;;
     crawl) CRAWL_PARALLEL=4 smoke crawl evidence ;;
@@ -30,7 +30,7 @@ leg() {
     suites) tests suites ;;
     options) tests options ;;
     tools) run_lanes tools::tools device::device ;;
-    minified) run_lanes minified::minified wear::wear ;;
+    minified) run_lanes minified::minified wear::wear; smoke share ;;  # share: alone, after them
     *) echo "ci-leg.sh: no leg '$1'" >&2; exit 2 ;;
   esac
 }
