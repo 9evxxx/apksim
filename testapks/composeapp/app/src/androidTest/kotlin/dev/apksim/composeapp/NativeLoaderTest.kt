@@ -37,7 +37,8 @@ class NativeLoaderTest {
   @get:Rule val timeout: Timeout = Timeout.seconds(60)
 
   // A library loaded first as another's dependency, then by the app: ART runs its JNI_OnLoad then (fbjni under React
-  // Native's SoLoader registers its natives there). apksim ran it only for a library not loaded before.
+  // Native's SoLoader registers its natives there). apksim ran it only for a library not loaded before. The parent has its
+  // own JNI_OnLoad, so nothing but the child's load can register childValue.
   @Test fun jniOnLoadRunsForALibraryFirstLoadedAsADependency() {
     OnLoadFixture.loadParentThenChild()
     assertEquals(false, OnLoadFixture.probeInitialized)
@@ -45,9 +46,22 @@ class NativeLoaderTest {
     assertEquals(43, OnLoadFixture.parentValue())
   }
 
+  // A library without a JNI_OnLoad gets the first one of those it needs, breadth first: ART asks bionic's dlsym, which
+  // looks through them all (issue 1135: a Swift app's own library has none, and Skip's bridge under it does). It runs once
+  // for each library that Java loads, so again when the one that has it, or another that needs it, is loaded too.
+  @Test fun jniOnLoadOfADependencyRunsForALibraryWithout() {
+    assertEquals("has its own", listOf("own"), OnLoadDepsFixture.load("own"))
+    assertEquals("needs mid, which needs deep, and near", listOf("near"), OnLoadDepsFixture.load("root"))
+    assertEquals("loaded before", emptyList<String>(), OnLoadDepsFixture.load("root"))
+    assertEquals("needs deep", listOf("deep"), OnLoadDepsFixture.load("mid"))
+    assertEquals("first load from Java", listOf("near"), OnLoadDepsFixture.load("near"))
+    assertEquals("first load from Java", listOf("deep"), OnLoadDepsFixture.load("deep"))
+    for (name in listOf("own", "mid", "near", "deep")) assertEquals(emptyList<String>(), OnLoadDepsFixture.load(name))
+  }
+
   // Exported Java_* functions in direct and transitive DT_NEEDED dependencies are bound when their dependent library is
   // loaded (matching ART's FindNativeMethod -> bionic dlsym(handle)), with the loaded library taking precedence over its
-  // dependencies and without running a dependency's JNI_OnLoad prematurely.
+  // dependencies. The child's JNI_OnLoad runs too, as the parent has none.
   @Test fun javaSymbolsInDtNeededDependenciesAreBound() {
     DepJavaFixture.loadParentOnly()
     // Load an unrelated library afterwards exporting depjava_grand_helper (999) so dlsym(parent_handle, ...) can only
@@ -58,11 +72,12 @@ class NativeLoaderTest {
     assertEquals(30, DepJavaFixture.grandValue())
     assertEquals(1, DepJavaFixture.shadowedValue())
     assertEquals(30, DepJavaFixture.dlsymHandleDep())
-    assertEquals(false, DepJavaFixture.childOnLoadRan)
+    assertEquals(true, DepJavaFixture.childOnLoadRan)
   }
 
   // Loading a dependent library afterwards must not re-bind an already-loaded dependency's Java_* export over a
-  // function registered via RegisterNatives in that dependency's JNI_OnLoad.
+  // function registered via RegisterNatives in that dependency's JNI_OnLoad. The dependent library has its own JNI_OnLoad:
+  // else the dependency's would run again and register the function anew.
   @Test fun rebindingDependencyDoesNotOverwriteRegisterNatives() {
     DepJavaFixture.loadReg()
     assertEquals(200, DepJavaFixture.registeredOverride())
@@ -693,6 +708,12 @@ class NativeLoaderTest {
 
   // nftw's struct stat (macOS) and FTW_ numbers (glibc).
   @Test fun nftwAndFtwWalkAsAndroids() = assertEquals("ok", libc("walk"))
+
+  // <fts.h> (issue 1135): FTS, FTSENT and the stat in it have a layout of bionic's own.
+  @Test fun ftsWalksAsAndroids() = assertEquals("ok", libc("fts"))
+
+  // As Swift's Foundation lists the certificates: the entries are at the device's paths, and can be opened there.
+  @Test fun ftsListsAFolderOfTheDevice() = assertEquals("ok", libc("ftsDevice"))
 
   // android/sharedmem.h (issue 1173): made, mapped twice, protected and closed in native code.
   @Test fun sharedMemoryIsAndroids() = assertEquals("ok", libc("sharedMemory"))

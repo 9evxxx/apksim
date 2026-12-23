@@ -30,7 +30,7 @@ JNIEXPORT jint JNICALL Java_dev_apksim_composeapp_DepJavaFixture_shadowedValue(J
   return 2;
 }
 
-// Must NOT run when only libdepjavaparent.so is passed to System.loadLibrary (matching ART).
+// Runs when only libdepjavaparent.so is passed to System.loadLibrary: that one has none, and ART finds this (onloaddepsfixture.c).
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   JNIEnv *env;
   if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
@@ -68,6 +68,10 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
 }
 #elif defined(REGUSER)
 int depjava_reg_helper(void);
+
+// Its own, so that loading this library does not run libdepjavareg.so's again (onloaddepsfixture.c), which would put
+// back a binding the load had overwritten.
+JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) { return JNI_VERSION_1_6; }
 
 JNIEXPORT jint JNICALL Java_dev_apksim_composeapp_DepJavaFixture_regUserValue(JNIEnv *env, jclass c) {
   return depjava_reg_helper() + 1;
