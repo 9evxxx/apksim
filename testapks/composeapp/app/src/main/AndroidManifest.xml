@@ -435,6 +435,15 @@
                 <data android:scheme="apksim" android:host="settings-intent" />
             </intent-filter>
         </activity>
+        <!-- apksim://documents: a folder chosen and a file saved with the system's documents app. -->
+        <activity android:name=".DocumentsActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="apksim" android:host="documents" />
+            </intent-filter>
+        </activity>
         <!-- apksim://mediaplayer?src=NAME: the framework MediaPlayer over an asset's descriptor, as an app plays a sound effect (issue 488). -->
         <activity android:name=".MediaPlayerActivity" android:exported="true">
             <intent-filter>
@@ -638,6 +647,13 @@
         <provider android:name=".SharedProvider" android:authorities="${applicationId}.shared" android:exported="false"
             android:grantUriPermissions="true" />
         <provider android:name=".StartupProvider" android:authorities="${applicationId}.startup" android:exported="false" />
+        <!-- A documents provider an app ships: DocumentsTest lists it. -->
+        <provider android:name=".SampleDocumentsProvider" android:authorities="${applicationId}.documents" android:exported="true"
+            android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
         <!-- Refuses a second onCreate in one process, as LeakCanary's installer does (issue 353). -->
         <provider android:name=".OnceOnlyProvider" android:authorities="${applicationId}.onceonly" android:exported="false" />
         <!-- Runs in another process: must never be created in the app's main process, even on first use (issue 799). -->

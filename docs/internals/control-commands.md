@@ -112,14 +112,29 @@ A failed save or relaunch returns a previously visible task to the foreground. A
 Other controls include `debug layout on|off|toggle` (Show layout bounds, Views and Compose; minified
 Compose apps need a `recreate`), `a11y [show]` (unlabeled controls, touch targets under 48 dp), `pick FILE...|cancel`
 (answers a document/photo picker). Activities started for a result now get one (`ActivityResults`): an in-app
-activity's setResult when it finishes; OPEN_DOCUMENT/GET_CONTENT/PICK/PICK_IMAGES open the Mac file panel (sheet;
-headless: `pick`) and return `content://dev.apksim.files/N/NAME` (`PickedFiles`: name, size, stream); anything else
+activity's setResult when it finishes (to the one that asked, also when either was recreated meanwhile: a request is kept by `ActivityController`, not by instance); OPEN_DOCUMENT/GET_CONTENT/PICK/PICK_IMAGES open the Mac file panel (sheet;
+headless: `pick`) and return `content://dev.apksim.files/N/NAME` (`PickedFiles`: name, size, stream); ACTION_OPEN_DOCUMENT_TREE (a folder)
+and ACTION_CREATE_DOCUMENT (saving a file) are chosen on the device's own storage, below; anything else
 leaving the app answers RESULT_CANCELED. They resolve to a stand-in for the system's documents app (`InstallState.standInPicker`), as
-libraries ask before they open one (Flutter's file_picker: "Can't find a valid activity to handle the request"; `PickerDiscoveryTest`). A pick from the images or videos resolves with a type or by MediaStore's collection alone (Robolectric's PackageManager does not ask the provider for its type). ACTION_CREATE_DOCUMENT (saving a file)
-and ACTION_OPEN_DOCUMENT_TREE (a folder) are not done, and resolve to nothing. The stand-in is a system package named Files and comes last (priority -1; a
+libraries ask before they open one (Flutter's file_picker: "Can't find a valid activity to handle the request"; `PickerDiscoveryTest`). A pick from the images or videos resolves with a type or by MediaStore's collection alone (Robolectric's PackageManager does not ask the provider for its type). The stand-in is a system package named Files and comes last (priority -1; a
 device's has 100, and offers the others' pickers inside it): the app's own picker for the type opens before it, then another app's under `apksim os`, also
 one its PackageManager does not show (`Host.updateActivityStack`; `crossapp-check.py`), and only then the file panel. The launcher sandbox blocks ~/Documents and ~/Desktop, so pick from
 Downloads. ACTION_SEND (and choosers) go to the Mac share menu and the log.
+A folder or a place to save (`DocumentChooser`, `DeviceDocuments` in storage-and-device.md): a dialog over the activity that asked, with the
+folders of /sdcard (it opens where EXTRA_INITIAL_URI says, else in Download for a file and at the top for a folder), "New folder", a name field for a file, and "Use this folder" or "Save". The app's own framework draws it, so every kind of run
+has a way to answer (a window, headless with `tap-text`, serve and beam, whose tabs may not send `pick`), and no Mac panel, native code or sandbox
+rule is needed: a Mac panel could only refuse every folder outside the instance's data. Nothing outside /sdcard can be chosen. `pick` answers it too and closes the
+dialog. It takes the rest of the line as one path, with its spaces, two in a row as one (a path of the file kinds still ends at a space), under /sdcard, /storage/emulated/0, /storage/self/primary or /mnt/sdcard:
+- a folder: `pick /sdcard/My Trips`, made if it is not there; `pick` alone is an error;
+- a file: `pick` saves the suggested name (EXTRA_TITLE) in Download, numbered if it is taken (`a (1).pdf`); `pick /sdcard/Documents/` the same in that
+  folder (a slash at the end, or a folder that is there); `pick /sdcard/Documents/a.pdf` that file, the one that is there if there is one, as a device
+  answers after "replace?". The name gets the extension of the type asked for if it has another, as a device's.
+
+An answer that cannot be is `error: ... (still waiting ...)`, makes nothing, and leaves the request open: a path elsewhere, a folder that cannot be made, and what Android
+refuses: as a tree /sdcard itself, Download and Android for a targetSdk of 30 or more (from AOSP's sources, not compared with a device), and Android/data, Android/obb and Android/sandbox for either. While one request waits, another picker is
+answered RESULT_CANCELED, as before. A picker's answer goes to the activity's new instance when it was recreated meanwhile (a rotation; the file kinds too, whose answer was lost),
+and the dialog moves there with its folder and name. One whose activity is gone for good is closed with a line in the log (finished, `restart`; also `process-death`, where a device answers the restored activity: not done).
+Not done: `pick` and the chooser in a test run (a test answers with an ActivityMonitor or Espresso-Intents, as for the other pickers). `DocumentsTest`, `PickerDiscoveryTest`, `apksim://documents` in `ci-smoke.sh`.
 Background work (`BackgroundWork`): started services run (and stop on stopSelf), JobScheduler jobs run once their
 delay passes (charging/idle ones wait for `jobs run ID`; WorkManager rides on this), alarms fire on the simulated clock
 (Robolectric's auto-schedule) and reach manifest receivers. `jobs [run ID]`, `services`, `alarms` list them.

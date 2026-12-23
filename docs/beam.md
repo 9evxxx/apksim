@@ -266,7 +266,8 @@ loop. (The Mac window already tells its own resizes from the user's apart: `self
   foreground would. Whether a hidden tab should also pause the app (`home`) is left to measure on real apps.
 - The Mac clipboard does not follow the app's either way (unlike an ordinary instance: see "The beam sandbox"),
   `http(s)` links open in the Mac's browser, notifications and permission prompts appear as today in the page, file
-  pickers stay `pick`-less as in serve until there is a page-side picker.
+  pickers stay `pick`-less as in serve until there is a page-side picker (a folder or a place to save is chosen in the app's
+  own screen, on its /sdcard).
 - Networking is the visitor's: the app reaches what their Mac reaches over IPv4, but not loopback, inside the beam
   sandbox (writes only to its own slot, scratch and out folder; "The beam sandbox"). The consent prompt says so.
 

@@ -662,6 +662,7 @@ public class SimRunner extends RobolectricTestRunner {
       {"android.media.MediaScannerConnection", "dev.apksim.ShadowSimMediaScannerConnection", "0"},
       {"android.media.MediaPlayer", "dev.apksim.video.ShadowSimMediaPlayer", "0"},
       {"android.provider.MediaStore$Images$Media", "dev.apksim.ShadowSimImagesMedia", "0"},
+      {"android.provider.DocumentsProvider", "dev.apksim.ShadowSimDocumentsProvider", "0"},
       {"android.os.Environment", "dev.apksim.ShadowSimEnvironment", "0"},
       {"android.os.storage.StorageManager", "dev.apksim.ShadowSimStorageManager", "0"},
       {"android.media.AudioTrack", "dev.apksim.video.ShadowSimAudioTrack", "0"},

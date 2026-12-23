@@ -145,8 +145,11 @@ stop again
 
 # --sdcard-file (SdcardSeeds): a file in /sdcard before onCreate, over what the slot had.
 echo "== --sdcard-file over the slot's file"
-start seeded.log --sdcard-file apksim-slot-check.txt=text:from-option
+start seeded.log --sdcard-file apksim-slot-check.txt=text:from-option --sdcard-file seeded/a.txt=text:three
 expect "onCreate saw" "$(text 'at app start:')" '^at app start: setting=written seed=seeded sdcard=from-option$'
+# MediaStore keeps a file that came from outside from the app; a folder the user chose does not.
+drive 'open apksim://documents' 'wait 1500' 'tap-text Pick a folder' 'wait 800' 'pick /sdcard/seeded' 'wait 800' >/dev/null
+expect "a chosen folder's files are read" "$(text 'folder:')" '^folder: #1 primary:seeded has \[a.txt 5(, .*)?\], note hi$'
 stop seeded
 
 # --data-file (DataSeeds): preferences and a file in the app's own data before onCreate, written again at every launch

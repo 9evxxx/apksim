@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Process
 import android.provider.MediaStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -33,6 +34,19 @@ class PickerDiscoveryTest {
         assertNotNull("$action $type", at)
         assertEquals("$action $type resolves outside the app", false, at.packageName == context.packageName)
       }
+    }
+  }
+
+  @Test fun aFolderIsChosenAndAFileIsSaved() {
+    val folder = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+    val saves = listOf("*/*", "application/pdf", "text/plain").flatMap { type ->
+      val save = Intent(Intent.ACTION_CREATE_DOCUMENT).setType(type).putExtra(Intent.EXTRA_TITLE, "a")
+      listOf(save, Intent(save).addCategory(Intent.CATEGORY_OPENABLE))
+    }
+    for (ask in saves + folder) {
+      val at = ask.resolveActivity(context.packageManager)
+      assertNotNull("$ask", at)
+      assertEquals("$ask resolves outside the app", false, at.packageName == context.packageName)
     }
   }
 
@@ -85,6 +99,15 @@ class PickerDiscoveryTest {
     assertTrue("exported", pm.getActivityInfo(at, 0).exported)
     val listed = pm.getInstalledApplications(0).filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 }.map { it.packageName }
     assertFalse("$listed", at.packageName in listed)
+  }
+
+  // What stands in for the system runs in the app's process, but the app's uid stays the app's alone: a provider or a
+  // service that checks its caller asks whose the uid is.
+  @Test fun theAppsUidIsItsOwn() {
+    val pm = context.packageManager
+    assertNotNull("the device's documents", pm.resolveContentProvider("com.android.externalstorage.documents", 0))
+    assertEquals(context.packageName, pm.getNameForUid(Process.myUid()))
+    assertEquals(listOf(context.packageName), pm.getPackagesForUid(Process.myUid())!!.toList())
   }
 
   private companion object {

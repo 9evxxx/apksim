@@ -974,7 +974,7 @@ an app writes itself (WAV, say) reaches it.
 
 - A mix of viewers' hearing the sound, the tab's microphone, the Mac's own camera (an app launch option `--camera fake` gives a session the test pattern, and a tab may
   send `camera pattern` or `camera off`; never `camera image`, which names a host file), `sysfs /sys/PATH VALUE` and `sysfs clear /sys/PATH` (a hardware state file under `/sys`: a plain path, a value of at most 128 characters), the soft keyboard (a hardware keyboard counts as connected, as in the Mac window), two-finger
-  gestures from the browser, file pickers (`pick`), multiple tabs sharing one session.
+  gestures from the browser, pickers that open a file (`pick`; a folder or a place to save a file is chosen in the app's own screen, on the instance's /sdcard), multiple tabs sharing one session.
 - A pool of more than one warm standby (one per apksim folder today, refilled ~2 s after each launch: a second
   session within that time launches cold).
 - Other video codecs (AV1) and sending only the changed region of a JPEG frame.

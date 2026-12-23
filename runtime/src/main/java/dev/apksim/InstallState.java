@@ -35,6 +35,7 @@ final class InstallState {
     standInPicker(app);
     standInWebView(app);  // and for the WebView's version (crash reporters, device info)
     MediaStoreProvider.install(app);  // a system provider: there before the app's own start
+    DeviceDocuments.register(app);
     installProviders(app);
   }
 
@@ -174,8 +175,7 @@ final class InstallState {
    * The system's documents app: what resolves a request for a file, and here for a photo too (a device's gallery). Apps
    * and libraries ask before they start one (Flutter's file_picker: "Can't find a valid activity to handle the
    * request", and nothing is picked). A start for a result is answered as before, by ActivityResults (the Mac's file
-   * panel, `pick`). It says nothing of what ActivityResults cannot answer: ACTION_CREATE_DOCUMENT and
-   * ACTION_OPEN_DOCUMENT_TREE.
+   * panel; for a folder or a new file, a chooser over the app; `pick`).
    *
    * <p>It stands behind every other activity (priority -1), as the app's own picker or another app's is what opens for a
    * request it has a filter for; Host asks for the apps this one cannot see first ({@link #isPicker}). On a device
@@ -210,6 +210,16 @@ final class InstallState {
       files.addDataType("*/*");
       files.setPriority(-1);
       spm.addIntentFilterForActivity(cn, files);
+      android.content.IntentFilter save = new android.content.IntentFilter(android.content.Intent.ACTION_CREATE_DOCUMENT);
+      save.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      save.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+      save.addDataType("*/*");
+      save.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, save);
+      android.content.IntentFilter folder = new android.content.IntentFilter(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
+      folder.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      folder.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, folder);
       android.content.IntentFilter media = new android.content.IntentFilter(android.content.Intent.ACTION_PICK);
       media.addAction(android.provider.MediaStore.ACTION_PICK_IMAGES);
       media.addCategory(android.content.Intent.CATEGORY_DEFAULT);

@@ -284,6 +284,6 @@ The Android clipboard stays in sync with your Mac's pasteboard in both direction
 <div class="sim-card-label">System panels</div>
 **Share sheet & file picker**
 
-Android sharing opens the macOS share menu, and document or photo pickers open the native macOS file panel.
+Android sharing opens the macOS share menu, and document or photo pickers open the native macOS file panel. An app that asks for a folder or for a place to save a file gets a chooser over its own screen, with the folders of the simulated device's `/sdcard`; it cannot be given a folder of your Mac. From a script, answer with `pick` (`pick /sdcard/My Trips`, or `pick` alone to save under the suggested name in Download).
 </div>
 </div>
