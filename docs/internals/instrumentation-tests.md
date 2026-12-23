@@ -442,10 +442,15 @@ singleTask/singleTop activity is delivered to its onNewIntent. More of a device'
   message (`ShadowRealTimeDisplayEventReceiver`), a main-thread clock read moves the clock up to real time
   (`ShadowRealTimeSystemClock`), a looper held by a traversal's sync barrier waits up to 100 ms for that frame
   (Espresso posts its check behind the barrier, drains, then blocks on it: without the wait it never ran) until
-  barriers have kept coming back for 250 ms with gaps under 100 ms (an endless animation), after which a barrier with
-  nothing due behind it counts as idle, as on a device; neither a message at the head between frames nor work due
-  behind one barrier starts that streak again (issue 131: a 16 ms ticker made an Espresso swipe's nested idle wait
-  frame after frame until the test's timeout; `RealTimeSwipeTest`), and
+  12 barriers or more have come over 250 ms or longer with the looper never idle between them (an endless animation),
+  after which a barrier with nothing due behind it counts as idle. Time alone let a few slow frames on a busy machine
+  count as one, and a launch's idle ended before its first layout (`RealTimeClockTest#anIdleWaitsForAFewSlowFrames`).
+  Only an idle looper (nothing due, no barrier) starts the count again: a message at the head between frames does not,
+  nor work due behind one barrier (issue 131: a 16 ms ticker made an Espresso swipe's nested idle wait
+  frame after frame until the test's timeout; `RealTimeSwipeTest`), nor a long frame
+  (`#anIdleEndsDuringAnAnimationWithLongFrames`). After a streak has ended an idle, over 100 ms without another look
+  does too, since a sleep or a latch's wait runs the queue without this look
+  (`#anIdleWaitsForALayoutAfterAnAnimationHasStopped`), and
   that wait comes before the looper peeks at its queue (`ShadowRealTimeTestLooperManager`), not in the clock read after
   the peek, where a worker's message posted between the two ended the idle without the frame and a launch had no view
   root (issue 944; `RealTimeClockTest#aLaunchWaitsForItsFirstFrameWhileAWorkerAnswers`), and
@@ -463,6 +468,8 @@ singleTask/singleTop activity is delivered to its onNewIntent. More of a device'
   endless animation for that long, so an Espresso click right after `openDrawer` acted mid-slide and missed
   (`DrawerSettleTest` on `apksim://drawer`, `-e drawerRepro true -e realtimeClock true`: fails at 250, passes at 500
   and 1000 with `RealTimeSwipeTest` still passing; the default is unchanged, and spotting a running Scroller is not done).
+  Not done: during an endless animation, `waitForIdleSync` does not wait for a layout asked for between its frames (a
+  device's does not return at all while a view asks for its next frame as it draws).
 - **System limits** (`SystemLimits`, `ShadowSimJobScheduler`, `TimeZones.ShadowSimAlarmManager`): what the system server
   lets one app have registered, with AOSP's numbers and exceptions (read in android16-release). Robolectric's services
   keep whatever they get, so a suite that left one default-network callback a test passed here and had its process
