@@ -358,19 +358,137 @@ public final class TestActivities {
     return StackWalker.getInstance().walk(s -> {
       boolean junit = false;
       for (StackWalker.StackFrame f : (Iterable<StackWalker.StackFrame>) s::iterator) {
-        String c = f.getClassName();
-        String m = f.getMethodName();
-        if (m.equals("runOnMainSync")
-            || (c.equals("androidx.test.core.app.ActivityScenario") && m.equals("onActivity"))  // inline on main here
-            || (c.equals("android.app.Activity") && m.equals("runOnUiThread"))  // inline on the main thread too
-            || (c.equals("android.app.Instrumentation") && m.startsWith("call"))
-            || (c.equals("android.content.ContentProvider") && m.equals("attachInfo"))) {
-          return false;
+        if (mainThreadWork(f)) return false;
+        if (f.getClassName().equals("org.junit.runners.model.FrameworkMethod$1")
+            && f.getMethodName().equals("runReflectiveCall")) {
+          junit = true;
         }
-        if (c.equals("org.junit.runners.model.FrameworkMethod$1") && m.equals("runReflectiveCall")) junit = true;
       }
       return junit;
     });
+  }
+
+  /**
+   * A frame of work a device runs on the main thread although the test body called it: runOnMainSync,
+   * ActivityScenario.onActivity (which runs its block at once when called on the main thread, onFragment's too),
+   * Activity.runOnUiThread (the same), a lifecycle call the framework makes (Instrumentation.callApplicationOnCreate,
+   * callActivityOnCreate and the rest), a provider's attachInfo.
+   */
+  private static boolean mainThreadWork(StackWalker.StackFrame f) {
+    String c = f.getClassName();
+    String m = f.getMethodName();
+    return m.equals("runOnMainSync")
+        || (c.equals("androidx.test.core.app.ActivityScenario") && m.equals("onActivity"))
+        || (c.equals("android.app.Activity") && m.equals("runOnUiThread"))
+        || (c.equals("android.app.Instrumentation") && m.startsWith("call"))
+        || (c.equals("android.content.ContentProvider") && m.equals("attachInfo"));
+  }
+
+  /**
+   * Whether this is the main thread standing in for the instrumentation thread a device runs a test on: a test run,
+   * outside any message's dispatch and any work a device runs on the main thread ({@link #mainThreadWork}). The test
+   * body, its rules and helpers are; the app's callbacks, runOnMainSync and onActivity blocks are not. Unlike Room's
+   * {@link #inTestBody}, it does not ask for JUnit's frame: a rule's code after its statement runs on the
+   * instrumentation thread too. Instrumentation.send*Sync deliver input here where the framework would refuse it.
+   */
+  static boolean onInstrumentationThread() {
+    if (!testRun() || !canRunMainQueue()) return false;
+    return StackWalker.getInstance().walk(s -> s.noneMatch(TestActivities::mainThreadWork));
+  }
+
+  /**
+   * Runs the main queue until {@code done} holds, the thread is interrupted, or {@code nanos} pass (Long.MAX_VALUE: no
+   * limit), the clock moving on by the real time waited, as {@link #await} does for a latch: for a wait whose end the
+   * main thread brings (an activity monitor's hit). True when {@code done} holds; on interrupt it returns false with
+   * the interrupt flag kept, so JUnit's FailOnTimeout fails an untimed wait cleanly instead of hitting its halt
+   * watchdog.
+   */
+  static boolean pumpUntil(java.util.function.BooleanSupplier done, long nanos) {
+    org.robolectric.shadows.ShadowLooper main = Shadow.extract(Looper.getMainLooper());
+    long start = System.nanoTime();
+    while (true) {
+      if (done.getAsBoolean()) return true;
+      if (Thread.currentThread().isInterrupted()) return false;
+      runDue(main, done, deadline(start, nanos));
+      if (done.getAsBoolean()) return true;
+      if (Thread.currentThread().isInterrupted()) return false;
+      long left = nanos == Long.MAX_VALUE ? Long.MAX_VALUE : nanos - (System.nanoTime() - start);
+      if (left <= 0) return false;
+      long stepStart = System.nanoTime();
+      java.util.concurrent.locks.LockSupport.parkNanos(Math.min(left, 2_000_000L));
+      advanceClock(System.nanoTime() - stepStart);
+    }
+  }
+
+  /**
+   * Instrumentation.waitForMonitor and waitForMonitorWithTimeout (and ActivityMonitor's own waits) from a test body:
+   * on a device the body waits on the instrumentation thread while the main thread starts the activity the monitor
+   * looks for. Here the body is on the main thread, so the wait held the queue that would start it: waitForMonitor
+   * never returned and the timed one gave null (ActivityMonitorWaitTest, with --start-activities). On the body's
+   * stand-in for the instrumentation thread ({@link #onInstrumentationThread}) the main queue runs while it waits.
+   */
+  @Implements(value = Instrumentation.ActivityMonitor.class)
+  public static class ShadowSimActivityMonitor {
+    @org.robolectric.annotation.RealObject private Instrumentation.ActivityMonitor self;
+
+    @Implementation
+    protected Activity waitForActivity() {
+      if (!onInstrumentationThread()) {
+        return org.robolectric.util.reflector.Reflector.reflector(ActivityMonitorReflector.class, self)
+            .waitForActivity();
+      }
+      return take(Long.MAX_VALUE);
+    }
+
+    @Implementation
+    protected Activity waitForActivityWithTimeout(long timeOut) {
+      if (!onInstrumentationThread()) {
+        return org.robolectric.util.reflector.Reflector.reflector(ActivityMonitorReflector.class, self)
+            .waitForActivityWithTimeout(timeOut);
+      }
+      return take(TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeOut)));
+    }
+
+    /** As the framework's waits: the activity last seen, which the monitor then forgets; null when none came. */
+    private Activity take(long nanos) {
+      pumpUntil(() -> last() != null, nanos);
+      synchronized (self) {
+        Activity a = last();
+        ReflectionHelpers.setField(self, "mLastActivity", null);
+        return a;
+      }
+    }
+
+    private Activity last() {
+      synchronized (self) {
+        return ReflectionHelpers.getField(self, "mLastActivity");
+      }
+    }
+
+    @org.robolectric.util.reflector.ForType(Instrumentation.ActivityMonitor.class)
+    interface ActivityMonitorReflector {
+      @org.robolectric.util.reflector.Direct
+      Activity waitForActivity();
+
+      @org.robolectric.util.reflector.Direct
+      Activity waitForActivityWithTimeout(long timeOut);
+    }
+  }
+
+  /**
+   * After input the test body delivered on the main thread (Instrumentation.send*Sync): runs what handling it queued
+   * on the main thread for now, up to a marker posted after it (a click a view posts on its up, a dialog's dismissal),
+   * as a device's main thread does while its test thread goes on. Bounded by the marker: work posted for later, a
+   * frame loop, stays queued, and the clock does not move. With --realtime-clock a traversal waits for the next vsync
+   * and its sync barrier holds the marker (a new dialog's first one, a layout asked for before a click), while the
+   * looper counts as idle: so there it waits for that frame, in real time.
+   */
+  static void runInputWork() {
+    org.robolectric.shadows.ShadowLooper main = Shadow.extract(Looper.getMainLooper());
+    boolean[] reached = {false};
+    new Handler(Looper.getMainLooper()).post(() -> reached[0] = true);
+    if (RealTimeClock.requested()) pumpUntil(() -> reached[0], TimeUnit.SECONDS.toNanos(5));
+    else runDue(main, () -> reached[0], System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
   }
 
   /**
@@ -424,14 +542,23 @@ public final class TestActivities {
    * back callbacks enabled (API 33+ opt-in, the default from 36) ViewRootImpl gives BACK to the window's top
    * OnBackInvokedCallback before the views see it, and Activity.onKeyUp then leaves BACK alone, so the key did
    * nothing. As ViewRootImpl: the up goes to the top callback (an app's, else the activity's own, which ends in
-   * ActivityClient.onBackPressed below); the down is consumed.
+   * ActivityClient.onBackPressed below); the down is consumed. In a test run keys and touches switch touch mode first,
+   * as ViewRootImpl's early input stage does ({@link TouchMode#atWindow}). A running instance's input has switched it in
+   * Host's dispatch, so there an app that calls its decor view's dispatchKeyEvent itself switches nothing, as on a device.
    */
   @Implements(className = "com.android.internal.policy.DecorView", isInAndroidSdk = false)
   public static class ShadowSimDecorView extends org.robolectric.shadows.ShadowViewGroup {
     @org.robolectric.annotation.RealObject private View realDecor;
 
     @Implementation
+    protected boolean dispatchTouchEvent(android.view.MotionEvent e) {
+      if (testRun()) TouchMode.atWindow(realDecor, e);
+      return org.robolectric.util.reflector.Reflector.reflector(DecorViewReflector.class, realDecor).dispatchTouchEvent(e);
+    }
+
+    @Implementation
     protected boolean dispatchKeyEvent(android.view.KeyEvent e) {
+      if (testRun() && TouchMode.atWindow(realDecor, e)) return true;  // a navigation key used up by leaving touch mode
       if (testRun() && e.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
         Activity a = activityOf(realDecor);
         if (a != null && android.window.WindowOnBackInvokedDispatcher.isOnBackInvokedCallbackEnabled(a)) {
@@ -457,6 +584,36 @@ public final class TestActivities {
     interface DecorViewReflector {
       @org.robolectric.util.reflector.Direct
       boolean dispatchKeyEvent(android.view.KeyEvent e);
+
+      @org.robolectric.util.reflector.Direct
+      boolean dispatchTouchEvent(android.view.MotionEvent e);
+    }
+  }
+
+  /** A PopupWindow's root (a Spinner's list, a menu, a dropdown): input reaching it switches touch mode as a DecorView's. */
+  @Implements(className = "android.widget.PopupWindow$PopupDecorView", isInAndroidSdk = false)
+  public static class ShadowSimPopupDecorView extends org.robolectric.shadows.ShadowViewGroup {
+    @org.robolectric.annotation.RealObject private View realDecor;
+
+    @Implementation
+    protected boolean dispatchTouchEvent(android.view.MotionEvent e) {
+      if (testRun()) TouchMode.atWindow(realDecor, e);
+      return org.robolectric.util.reflector.Reflector.reflector(PopupDecorViewReflector.class, realDecor).dispatchTouchEvent(e);
+    }
+
+    @Implementation
+    protected boolean dispatchKeyEvent(android.view.KeyEvent e) {
+      if (testRun() && TouchMode.atWindow(realDecor, e)) return true;
+      return org.robolectric.util.reflector.Reflector.reflector(PopupDecorViewReflector.class, realDecor).dispatchKeyEvent(e);
+    }
+
+    @org.robolectric.util.reflector.ForType(className = "android.widget.PopupWindow$PopupDecorView")
+    interface PopupDecorViewReflector {
+      @org.robolectric.util.reflector.Direct
+      boolean dispatchKeyEvent(android.view.KeyEvent e);
+
+      @org.robolectric.util.reflector.Direct
+      boolean dispatchTouchEvent(android.view.MotionEvent e);
     }
   }
 
@@ -1233,6 +1390,89 @@ public final class TestActivities {
     @org.robolectric.annotation.RealObject private Instrumentation self;
 
     /**
+     * The display's touch mode, as the window manager sets it for Instrumentation.setInTouchMode (and resetInTouchMode,
+     * ActivityTestRule's initialTouchMode): the windows already open switch too, as on an API 36 device. Robolectric's
+     * only set the answer for windows added later.
+     */
+    @Implementation
+    protected void setInTouchMode(boolean inTouch) {
+      if (!TouchMode.on()) {
+        super.setInTouchMode(inTouch);
+      } else if (Looper.myLooper() == Looper.getMainLooper()) {
+        TouchMode.set(inTouch);
+      } else {
+        post(() -> TouchMode.set(inTouch));  // the window manager tells the windows later, on their thread
+      }
+    }
+
+    /**
+     * Instrumentation.sendKeySync, and through it sendKeyDownUpSync, sendCharacterSync and sendStringSync: the key
+     * goes to the focused window and the call returns once the app has handled it, as a device's input manager injects
+     * it (INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH). A device runs the test body on the instrumentation thread; here it
+     * is on the main thread, where the framework's validateNotAppThread threw ("This method can not be called from the
+     * main application thread"), and Robolectric's input manager drops what reaches it from any other thread. The
+     * event is the framework's own copy (its source, times and FLAG_FROM_SYSTEM), and it switches touch mode as a
+     * device's input stages do ({@link ShadowSimUiAutomation#deliver}). From the main thread's own work (runOnMainSync,
+     * an app callback) it still throws, as on a device.
+     */
+    @Implementation
+    protected void sendKeySync(android.view.KeyEvent event) {
+      if (!injectsHere()) {
+        org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).sendKeySync(event);
+        return;
+      }
+      long eventTime = event.getEventTime() == 0 ? android.os.SystemClock.uptimeMillis() : event.getEventTime();
+      long downTime = event.getDownTime() == 0 ? eventTime : event.getDownTime();
+      int source = event.getSource() == android.view.InputDevice.SOURCE_UNKNOWN
+          ? android.view.InputDevice.SOURCE_KEYBOARD : event.getSource();
+      android.view.KeyEvent e = new android.view.KeyEvent(event);
+      e.setTime(downTime, eventTime);
+      e.setSource(source);
+      e.setFlags(event.getFlags() | android.view.KeyEvent.FLAG_FROM_SYSTEM);
+      inject(e);
+    }
+
+    /** As {@link #sendKeySync}, for a touch at screen coordinates: to the window under it; a down enters touch mode. */
+    @Implementation
+    protected void sendPointerSync(android.view.MotionEvent event) {
+      if (!injectsHere()) {
+        org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).sendPointerSync(event);
+        return;
+      }
+      if ((event.getSource() & android.view.InputDevice.SOURCE_CLASS_POINTER) == 0) {
+        event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);  // the framework sets the caller's event so too
+      }
+      inject(event);
+    }
+
+    /** As {@link #sendKeySync}, for a trackball move: to the focused window's views (View.onTrackballEvent). */
+    @Implementation
+    protected void sendTrackballEventSync(android.view.MotionEvent event) {
+      if (!injectsHere()) {
+        org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self)
+            .sendTrackballEventSync(event);
+        return;
+      }
+      if (!event.isFromSource(android.view.InputDevice.SOURCE_CLASS_TRACKBALL)) {
+        event.setSource(android.view.InputDevice.SOURCE_TRACKBALL);
+      }
+      inject(event);
+    }
+
+    /**
+     * Off the main thread (a test's own thread; a live instrumentation's, in a running instance) or on it as the test
+     * body's stand-in for the instrumentation thread. Elsewhere on the main thread the framework's check throws.
+     */
+    private static boolean injectsHere() {
+      return Looper.myLooper() != Looper.getMainLooper() || TestActivities.onInstrumentationThread();
+    }
+
+    private static void inject(android.view.InputEvent event) {
+      ShadowSimUiAutomation.deliver(event, true);
+      if (Looper.myLooper() == Looper.getMainLooper()) TestActivities.runInputWork();
+    }
+
+    /**
      * RoboMonitoringInstrumentation.onCreate registers its monitor and then calls this, before the test's Application is
      * made: from here on the process's monitor takes its place ({@link #oneLifecycleMonitor}).
      */
@@ -1288,6 +1528,15 @@ public final class TestActivities {
     interface InstrumentationReflector {
       @org.robolectric.util.reflector.Direct
       void onCreate(Bundle arguments);
+
+      @org.robolectric.util.reflector.Direct
+      void sendKeySync(android.view.KeyEvent event);
+
+      @org.robolectric.util.reflector.Direct
+      void sendPointerSync(android.view.MotionEvent event);
+
+      @org.robolectric.util.reflector.Direct
+      void sendTrackballEventSync(android.view.MotionEvent event);
 
       @org.robolectric.util.reflector.Direct
       void callActivityOnResume(Activity activity);

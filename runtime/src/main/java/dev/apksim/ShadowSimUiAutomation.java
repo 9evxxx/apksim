@@ -552,11 +552,43 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
   @Implementation
   @Override
   protected boolean injectInputEvent(android.view.InputEvent event, boolean sync) {
+    // --uia engine: a test's first use of UiAutomation turns accessibility on, as on a device
+    if (TestActivities.testRun() || Looper.myLooper() == Looper.getMainLooper()) Uia.connect(real);
+    return deliver(event, sync);
+  }
+
+  /**
+   * An event as a device's input system delivers it to the app's windows: UiAutomation.injectInputEvent, and
+   * Instrumentation.send*Sync (TestActivities.ShadowSimInstrumentation), which on a device inject through the input
+   * manager and do not connect UiAutomation. Keys and trackball moves go to the focused window, touches to the window
+   * under them. Returns once the window has handled it.
+   */
+  static boolean deliver(android.view.InputEvent event, boolean sync) {
+    if (event instanceof android.view.MotionEvent m
+        && m.isFromSource(android.view.InputDevice.SOURCE_CLASS_TRACKBALL)) {
+      // ViewRootImpl gives a trackball move to the focused window's views; Robolectric (and the Host's queue) would
+      // take it for a touch. Not turned into D-pad keys when no view takes it, as ViewRootImpl's synthetic stage does.
+      return onMainPosted(() -> {
+        View root = keyWindow();
+        return root != null && root.dispatchTrackballEvent(m);
+      });
+    }
     // On the main thread (an instrumentation's onCreate, runOnMainSync) the Host loop that would take the event is
     // this thread, so the queue would never be served: dispatch directly, as in test runs.
     if (TestActivities.testRun() || Looper.myLooper() == Looper.getMainLooper()) {
-      Uia.connect(real);  // --uia engine: a test's first use of UiAutomation turns accessibility on, as on a device
-      return super.injectInputEvent(event, sync);
+      return onMainPosted(() -> {
+        // Touch mode switches before the window gets the event, as on a device (TouchMode.atWindow). The root views
+        // that dispatch it switch too (a DecorView's, a PopupWindow's); this also covers windows apksim has no shadow
+        // for (a Compose Popup's), and for keys the window a device's input dispatcher gives them to.
+        View focused = event instanceof KeyEvent ? keyWindow() : null;
+        if (TouchMode.atWindow(focused, event)) return true;
+        // Robolectric gives a key to the topmost focusable window even when it is hidden (Dialog.hide).
+        if (focused != null) {
+          focused.dispatchKeyEvent((KeyEvent) event);
+          return true;  // as Robolectric's: injected, whether or not a view took it
+        }
+        return ShadowUiAutomation.injectInputEvent(event);  // what Robolectric's instance method does
+      });
     }
     if (event instanceof android.view.MotionEvent m) {
       int masked = m.getActionMasked();
@@ -624,6 +656,26 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
   }
 
   private static final java.util.Set<String> DROPPED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+  /**
+   * The window a key or trackball move goes to ({@link Host#keyTarget}), null for none; main thread. A
+   * window just added (a dialog shown right before the key) has no size until its first traversal, so keyTarget passes
+   * over it to the one below. On a device the main thread runs that traversal before it gets the key, so from the test
+   * body it runs here first, and with it the window focus change show() posted: one that came between a key's down and
+   * up would lose the press.
+   */
+  private static View keyWindow() {
+    if (windowPending() && TestActivities.onInstrumentationThread()) TestActivities.runInputWork();
+    return Host.keyTarget(Host.rootViews());
+  }
+
+  /** Whether a window that is shown has not had its first traversal, which attaches its views and gives it a size. */
+  private static boolean windowPending() {
+    for (View r : Host.rootViews()) {
+      if (r.getVisibility() == View.VISIBLE && !r.isAttachedToWindow()) return true;
+    }
+    return false;
+  }
 
   /** Queues input with the Host and, when SYNC, waits until the Host has dispatched it, as a device's injection does. */
   private static boolean live(boolean sync, String... command) {
@@ -717,6 +769,54 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
   }
 
   // ------------------------------------------------------------------------------------------------------------------
+
+  /**
+   * As {@link #onMain}, but from another thread of a test run the work is posted to the main looper, which the test
+   * body runs while it waits for that thread (a latch, a sleep), and this waits for it. onMain's runOnMainSyncNoIdle
+   * runs it on the calling thread in a test run's looper mode, where window lookups that must be on the main thread
+   * (ActivityLifecycleMonitor's) threw: input a test sent from its own thread (Instrumentation.sendKeyDownUpSync).
+   *
+   * <p>A body that waits for that thread with a call that does not run the main queue (Thread.join, Future.get) would
+   * hold both for good, where a device's main thread is free. So after 30 s (a device's own limit for injected input;
+   * -Dapksim.inputTimeout=MS) this throws, naming what the main thread waits in. Only when the work has not started
+   * and the main thread is in a wait with no end of its own: a handler that takes long, a busy main thread and a wait
+   * with a timeout are waited for.
+   */
+  private static <T> T onMainPosted(Callable<T> work) {
+    if (Looper.myLooper() == Looper.getMainLooper() || !TestActivities.testRun()) return onMain(work);
+    // Taken by whoever comes first: the main thread starting the work, or this one giving up on it.
+    java.util.concurrent.atomic.AtomicBoolean taken = new java.util.concurrent.atomic.AtomicBoolean();
+    java.util.concurrent.FutureTask<T> task =
+        new java.util.concurrent.FutureTask<>(() -> taken.compareAndSet(false, true) ? work.call() : null);
+    new android.os.Handler(Looper.getMainLooper()).post(task);
+    long limit = Math.max(1, Long.getLong("apksim.inputTimeout", 30_000));
+    try {
+      while (true) {
+        try {
+          return task.get(limit, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+          Thread main = Looper.getMainLooper().getThread();
+          Thread.State state = main.getState();
+          StackTraceElement[] at = main.getStackTrace();
+          if (state != Thread.State.WAITING && state != Thread.State.BLOCKED) continue;
+          if (!taken.compareAndSet(false, true)) continue;  // started: its handler may take as long as it needs
+          Throwable where = new Throwable("the main thread (" + state + ")");
+          where.setStackTrace(at);
+          throw new IllegalStateException("Input from " + Thread.currentThread() + " was not delivered in " + limit
+              + " ms: the main thread, which also runs the test body here, is blocked in "
+              + (at.length == 0 ? "an unknown call" : at[0]) + ". Wait for this thread with CountDownLatch.await, "
+              + "which lets the main thread go on, not with Thread.join or Future.get.", where);
+        }
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    } catch (java.util.concurrent.ExecutionException e) {
+      if (e.getCause() instanceof RuntimeException r) throw r;
+      if (e.getCause() instanceof Error r) throw r;
+      throw new IllegalStateException(e.getCause());
+    }
+  }
 
   /** Runs on the main thread: the test's own thread here (Instrument), or posted there from another one. */
   private static <T> T onMain(Callable<T> work) {

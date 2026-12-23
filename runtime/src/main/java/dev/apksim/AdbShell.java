@@ -2588,7 +2588,7 @@ final class AdbShell {
         return Thermal.command(a);
       }
       case "touchmode" -> {
-        return TouchMode.command(a);  // until the next test's setup
+        return TouchMode.command(a);  // carries over to later tests in the process, as on a device
       }
       case "fold" -> {
         return Fold.testRunCommand(a);  // until the next test's setup
