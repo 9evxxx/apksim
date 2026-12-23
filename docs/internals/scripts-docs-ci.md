@@ -148,7 +148,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `fused-location-pilot-check.sh [APK] [TEST_APK]` (manual source-checkout check for `--experimental-gms-location` #1011; not in `ci-smoke.sh` since the Docker image does not stage `work/experimental/`: out-of-JAR check, disabled baseline, fine/coarse-only/date-line/revoked/cleared/fresh-launch fixes, and `FusedLocationInstrumentTest` under `--instrument`),
   `mcp-check.py` (both MCP protocol eras, a test-app journey, the agent controls across an app restart, process death with an unsaved draft and a saved back stack, errors and timeouts),
   `webrtc-check.py PORT` (H.264 over a peer connection into the test app's `webrtc` module: frames decoded, the four
-  colours and a moving square by pixels, ci-smoke's app leg; `--url` from a WHEP server, by hand),
+  colours and a moving square by pixels, then frames with a rotation, mirrored and cut to the layout in a TextureView, a
+  SurfaceViewRenderer, a FrameListener's bitmap and an ImageReader, a SurfaceTexture's frames by their times, and with `--gles on`, by hand, in an encoder's Surface; ci-smoke's app leg; `--url` from a WHEP server, by hand),
   `wearable-pilot-check.sh [APK]` (manual source-checkout check for `--experimental-gms-wearable` #1026; not in `ci-smoke.sh` since the Docker image does not stage `work/experimental/`: out-of-JAR check, disabled baseline, unpaired error, 3-node targeted routing + `/sync today` path round-trip + broker-quit cleanup + socket rebind, two simultaneous parallel pairs, and fresh launch),
   `frame-order-check.sh PORT [DIR]` (a frame's drawing comes before the messages it posted, and once, on `apksim://frame-order`, frame commit callbacks run once per registration, and a view or a Compose layer such a message moves is in every frame; ci-smoke's app leg),
   `flutter-engine-strings.py VERSION|FILE...` (whether a Flutter version's debug engine has the strings the loader changes for Dart's JIT, native.md "Flutter": downloads the engine, 12 to 190 MB; by hand, for a new Flutter release),
@@ -319,8 +320,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   provider's constructor that fails the second time failing the run),
   `replaced-class-check.sh` (the same places: `testapks/replaced-class-fixture`, the framework's subclasses of classes whose
   shadow apksim replaces, GLSurfaceView with and without `--gles on`, an app's own EGL code at
-  `--max-fps 10`, what a SurfaceView's callbacks hear and when, what views show of EGL's frames where there is a real GLES, and a test
-  run; robolectric-overrides.md "Replaced shadows"),
+  `--max-fps 10`, what a SurfaceView's callbacks hear and when, what views show of EGL's frames where there is a real GLES, a movie
+  with each rotation upright in a SurfaceView and a TextureView, and a test run; robolectric-overrides.md "Replaced shadows"),
   `kotlin-reflect-check.sh` (the same places: `testapks/kotlin-reflect-fixture`, an enum's primary constructor and its
   `@kotlin.Metadata` in a minified app, as built, in copies without what tells that the app reads it, and in two of those
   with a class of kotlin-metadata-jvm's name;

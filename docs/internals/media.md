@@ -7,7 +7,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 WebRTC (libwebrtc in the APK) works end to end: `bionic_net.c` translates sockets and emulates the netlink
 interface dump; `HostNetworks` shows the host's interfaces to ConnectivityManager (libwebrtc ignores unnamed ones);
 `SimVideoDecoderFactory` adds H.264 (`VtH264Decoder`: VideoToolbox, `native/videotoolbox.m`; on Linux libavcodec, below); `SimEglRenderer`
-draws frames without GL into TextureViews via `ShadowSimTextureView` and `VideoSurfaces`. The translator substitutes
+draws frames without GL into TextureViews and SurfaceViews via `VideoSurfaces` ("WebRTC's renderer" below). The translator substitutes
 these for `DefaultVideoDecoderFactory` and `EglRenderer` (`MethodTranslator.SUBSTITUTES`). `runtime/stubs/` holds
 compile-only org.webrtc signatures: never give a stub field an initializer, javac inlines constants. Code that runs
 for every app (startup, shadows) must not touch a class that references org.webrtc: APKs without libwebrtc then fail
@@ -131,7 +131,7 @@ a SurfaceTexture's Surface with no view, of the encoder's size. Every producer e
   encoder's stream (`mTimestampOffset`), so it lines up with sound an app times by that clock; the two clocks are unrelated here. A picture without one (a Canvas has no way to give it) has the time it came, on
   `System.nanoTime`'s clock. One not later than the picture before is dropped (GraphicBufferSource's `calculateCodecTimestamp_l`).
 - *Room*: with 16 packets waiting, a swap, `lockCanvas` or a post waits until the app takes some, as a producer does for a buffer
-  on a device; stderr says so after 5 s. The camera drops its frame instead. A decoder's `releaseOutputBuffer` into the Surface
+  on a device; stderr says so after 5 s. The camera drops its frame instead, and so does WebRTC's renderer, which draws on the thread that brings the frame. A decoder's `releaseOutputBuffer` into the Surface
   never waits: the packets of an app that shows pictures and takes none pile up.
 - *Size*: a window's buffers are of the encoder's size. One made on a persistent Surface that no encoder has taken yet is 1x1,
   as a BufferQueue's default, and gets the size with its first swap after one takes it; what it showed until then is not encoded, where a device has that picture.
@@ -147,7 +147,7 @@ a SurfaceTexture's Surface with no view, of the encoder's size. Every producer e
 
 Not done: HE-AAC, multichannel AAC and Opus encoders, and encoders of other types. `MediaCodecsTest`: tones by pitch, level and
 channel, pictures by colour after a muxer and a retriever, bit rates on noise, key frames, every listed setting opened, and an input
-Surface, a codec's own and a persistent one, drawn into by OpenGL, a Canvas, a decoder and native code. On
+Surface, a codec's own and a persistent one, drawn into by OpenGL, a Canvas, a decoder and native code, and a decoder's rotation in a view. On
 the image it checks libavcodec's, OpenH264's and libopus's halves, in `mac-native` the Mac's. Not compared with a device.
 In async mode (Media3's default) Robolectric's start hands the app one input buffer and gives each back only when the
 output it became is released, so a player had one picture in flight and ExoPlayer decoded ~40 a second: a 1080p60
@@ -167,7 +167,7 @@ by VideoToolbox at the view's size, up or down (3 pooled Bitmaps of that size pe
 1:1 (a new view size is taken once it has held for 10 pictures, so a window drag does not replace the pool on
 every picture): a 640x360 clip in a 1600x900 view had Skia's upscale at ~40% of raster time (raster 9.4 → 5.9 ms on average,
 `apksim://bitmaps?video=1` on `--device tablet`; `-Dapksim.videoAtViewSize=false` keeps the picture's size when
-smaller); audio ones
+smaller; the format's rotation: "Rotation" below); audio ones
 carry 16-bit PCM. `ShadowSimAudioTrack` plays AudioTrack PCM (16-bit, 8-bit, float) on the Mac's default output
 through a CoreAudio AudioUnit (on Linux a `VirtualOut` clock, nothing played), and its playback head moves only as frames are played: Robolectric's counts everything
 written as played at once, which would let ExoPlayer's audio clock race. Stream volume (issue 755): each track plays at its own gain
@@ -290,6 +290,49 @@ ci-smoke's app leg. The build stage runs `native/linux/avdecoder_check.c` on `te
 (B-frames, pts, size, colours, the I420 conversions, a reset, and `check_widths`: every pixel, and the bytes after
 them, at 70 widths and in five formats; `.h265`
 too when HEVC is built, else it checks HEVC does not open).
+Rotation (`MediaFormat.KEY_ROTATION`, which MediaExtractor and Media3 set from the container: a phone records upright video as a
+landscape picture to be turned by 90). In AOSP (android16-release, read, not compared with a device) a decoder never turns pixels: it
+gives the Surface's buffers a transform (SurfaceUtils.cpp's `setNativeWindowRotation`, Codec2's CCodecBufferChannel.cpp), and whoever
+reads the buffers decides:
+- *A view* shows them turned: SurfaceFlinger for a SurfaceView, HWUI for a TextureView (`getBitmap` and PixelCopy too). So does
+  `Decoder.draw` when a view shows the Surface: the picture is converted at the view's size, with the sides swapped for 90 and 270, into
+  one kept Bitmap (`unturned`), and that is drawn turned into the pooled one, which the view still blits 1:1. Turning as the
+  view draws would need no copy, but the raster thread then samples every pixel. Media3 leaves the turn to the decoder (it only swaps the
+  size it reports), so its views and a `TextureView` or `SurfaceView` of the app's own need nothing else. Flutter's video_player in a
+  platform view gives ExoPlayer a SurfaceView's Surface, the same way, but was not run.
+- *MediaSync* hands each buffer on with its transform (MediaSync.cpp's `renderOneBufferItem_l`): turned when its output is a view's.
+- *An encoder's input Surface* takes the buffers as decoded: GraphicBufferSource.cpp never reads the transform. Here too, and the app
+  says how to turn the new movie (`setOrientationHint`).
+- *An ImageReader* gives the pixels as decoded (the transform is a hidden field of the Image), and *a SurfaceTexture an app reads itself* has them
+  so in its texture, with the turn in `getTransformMatrix`. Here both get them unturned too, as no view shows them. Not done: the turn in the matrix, so an
+  app that draws such a texture by its matrix shows the video on its side.
+
+A value that is no multiple of 90 is no turn, and -90 is 270, as there. Cost, a 1080x1920 clip at 60 a second through ExoPlayer in an 822x1461 view on a
+busy M-series Mac: 5.2 ms a picture on the player's thread with a rotation of 90 against 1.6 ms for the same clip coded upright, none dropped; no difference on the raster thread.
+`MediaCodecsTest` checks these by pixels: a TextureView for each angle, MediaSync, an encoder's Surface and an ImageReader (not a SurfaceTexture an app reads itself); `TurnedVideoActivity` of
+`replaced-class-fixture` has a SurfaceView, which has a surface only in a running instance. `VideoView`
+has no picture to turn (MediaPlayer draws none).
+WebRTC's renderer (`SimEglRenderer`, in place of `EglRenderer`) shows a frame as the original's matrices do (read in the bytecode of
+stream-webrtc-android 1.3.10: `renderFrameOnRenderThread`, `VideoFrameDrawer.drawFrame`; not compared with a device), the same for every
+target: turned clockwise by `VideoFrame.getRotation()`, cut around its middle to `setLayoutAspectRatio` (0: not cut), mirrored
+(`setMirror`, `setMirrorVertically`) as it is then seen, and stretched to the target. A `FrameListener` gets all of the frame, turned
+and mirrored, not cut. Targets are what `VideoSurfaces.textureOf` knows: a TextureView's SurfaceTexture, or a Surface of one, of a
+SurfaceView (`createEglSurface(Surface)`, which `SurfaceEglRenderer` calls for libwebrtc's own `SurfaceViewRenderer`; that view was
+empty before), of an encoder, which gets the frame's time when `init` asked for it, or of an ImageReader or a SurfaceTexture the app
+reads itself (`SurfaceTarget`; Flutter's flutter_webrtc draws into such ones). Those last two get pictures of exactly their buffers'
+size, as from an EGL surface, and `clearImage` sends them one of its colour. Overloads call each other only where the
+original's do, as an app's subclass may override one to call another (`createEglSurface(SurfaceTexture)` with a Surface it makes). Cut and scaled down to the view by libyuv, with
+the sides swapped for 90 and 270; a turn or a mirroring is one more draw through a kept Bitmap (`unturned`, as a decoder's), and a frame
+that needs neither costs what it did.
+An app that turns or mirrors its view itself has frames without the rotation, or would be turned twice on a device too; a stream
+without a rotation in a view with no layout ratio is drawn as before. `scripts/webrtc-check.py` checks all of it by pixels on the
+`webrtc` module's `webrtc://views`, that case and an ImageReader's image too, and that a SurfaceTexture the app reads itself gets each frame with its time, that `clearImage` and `releaseEglSurface`'s callback come after a frame
+being drawn (as on the original's one render thread; without the wait it covered what the app drew next), and a stream sent with a rotation in a `SurfaceViewRenderer`.
+Not done: flutter_webrtc itself was not run on this (its app needs a second peer); the local camera's frames, held in a GL texture (`TextureBuffer`): with
+`--camera fake` a `Camera2Capturer` starts, but its `SurfaceTextureHelper` hears of no frame, and with `--gles on` `SurfaceTextureHelper.create`
+gives null (`generateTexture: GLES20 error: 1280`, an invalid enum: probably the external texture; both tried once, by hand). Once such frames do arrive, their `toI420` needs a real EGL
+(flutter_webrtc's camera was flat green without one, on another branch); an app's own `GlDrawer`; `setFpsReduction` and `pauseVideo`; `clearImage`'s colour on a view, and `clearImage` on an encoder's Surface (no picture, where a device's gets one). In a test
+run (`--instrument`) a SurfaceView has no surface, so a `SurfaceViewRenderer` shows nothing there.
 Control commands: `video` (decoded/drawn counts, surfaces, `codecsConfigured` (all video codecs so far), each view's own `pictures=N` and `no codec attached` until a codec (configured with it or moved to it) or a publisher reaches it; MediaCodec counters with decode/draw ms, the video decoders
 MediaCodecList lists (`listed`), and each live
 codec's output: a view size, or `untracked` when the player moved it to its own placeholder surface, i.e. it has no
