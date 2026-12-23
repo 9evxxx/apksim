@@ -938,8 +938,7 @@ public class Host {
    * null. Some that never draw are skipped: ViewRootImpl's MSG_TOUCH_BOOST_TIMEOUT (39) and
    * MSG_CHECK_INVALIDATION_IDLE (40), frame-rate bookkeeping that reposts itself for a few seconds after touches and
    * drawing, and AnimationHandler's pauser, which pauses the animators of windows no longer visible a second after one
-   * goes (every `restart`), a focused EditText's caret blink (Editor$Blink, every 500 ms), and the freeing of a WebView's
-   * second picture.
+   * goes (every `restart`), and a focused EditText's caret blink (Editor$Blink, every 500 ms).
    */
   private static String dueMessage(long until) {
     try {
@@ -954,8 +953,6 @@ public class Host {
         if (m.getCallback() != null && m.getCallback().getClass().getName().equals("android.widget.Editor$Blink")) continue;
         // AndroidX ProfileInstaller posts a delayed (~5 s) background write at startup; it never draws anything.
         if (m.getCallback() != null && m.getCallback().getClass().getName().startsWith("androidx.profileinstaller.ProfileInstallerInitializer")) continue;
-        // A WebView's second picture goes a second after the page's last change: nothing on screen changes with it.
-        if (m.getCallback() != null && m.getCallback().getClass().getName().equals("dev.apksim.webview.SimWebView$Still")) continue;
         if ((m.what == 39 || m.what == 40) && handler.equals("android.view.ViewRootImpl$ViewRootHandler")) continue;
         if (m.what == 2 && handler.equals("android.view.Choreographer$FrameHandler") && m.obj != null
             && m.obj.getClass().getName().startsWith("android.animation.AnimationHandler$$Lambda")) continue;
@@ -2894,7 +2891,16 @@ public class Host {
   /** Whether the script queue's next character waits for the answer to the key before it. */
   private boolean waitsForKey(char ch, boolean pasted) {
     if (pendingHighSurrogate != 0) return false;  // its first half has waited
+    if (pageUnanswered(focusOf(keyTarget(rootViews())))) return true;
     return keyUnanswered && (focusUnsettled ? noTextEditor(focusOf(keyTarget(rootViews()))) : commitsForLateKeys(ch, pasted));
+  }
+
+  /**
+   * A WebView whose page has not answered its last key or touch (dev.apksim.webview): any of them may move the focus, a full
+   * field to the next one too, and until then it tells of the field before.
+   */
+  private static boolean pageUnanswered(View focused) {
+    return drawingElsewhere != null && focused instanceof android.webkit.WebView && dev.apksim.webview.Mac.unanswered(focused, KEY_ANSWER_NANOS);
   }
 
   /**
@@ -3277,6 +3283,11 @@ public class Host {
       @Override
       public boolean waitsForWindow(SimWindow.Event e) {
         return Host.this.waitsForWindow(e, System.nanoTime());
+      }
+
+      @Override
+      public boolean waitsForPage() {
+        return pageUnanswered(focusOf(keyTarget(rootViews())));
       }
 
       @Override
