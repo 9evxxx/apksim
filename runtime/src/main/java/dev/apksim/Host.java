@@ -3950,6 +3950,7 @@ public class Host {
       case "redraw" -> {
         // Draws a frame now even if nothing changed (a frame stream that just started needs the current screen).
         for (View r : rootViews()) r.invalidate();
+        controls.streamHidden();  // nothing draws in the background
       }
       default -> {
         String r = controls.run(a);
