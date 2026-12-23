@@ -177,6 +177,7 @@ void *gles_target(const char *name, GlesCall *call);
 int gles_enter(const GlesCall *call, uint64_t *x, const uint64_t *stack, uint64_t *out);
 void gles_lock(void);  // for native code: one call at a time goes into the library, Java's too. Never held over a call of JNI
 void gles_unlock(void);
+void *gles_library_function(const char *name);  // the library's own function; what a call goes to may be externaltex.c's
 int gles_has(const char *name);  // whether the real GLES has this function: the one Java loaded, or the one nativegl.c would (NULL: whether there is one)
 typedef const unsigned char *(*GlesString)(unsigned);
 typedef void *(*GlesProc)(const char *);
@@ -187,6 +188,32 @@ int gles_current(void);                   // whether it has
 unsigned gles_initialize(void *fn, void *display, int *major, int *minor);
 unsigned gles_terminate(void *fn, void *display, int *ended);
 int gles_stand_in(void);                  // whether it has none, but a context of Java's EGL stand-in instead
+// hwbuffer.c: libandroid's AHardwareBuffer_*, through dev.apksim.video.GraphicFrame. Init takes a JNIEnv *. The pixels
+// stay as they are until hwbuffer_pixels_done, which goes with a hwbuffer_pixels that returned 1.
+typedef struct HwBuffer HwBuffer;  // AHardwareBuffer
+typedef struct { const void *pixels; int width, height, format, bgra; } HwPixels;
+void hwbuffer_init(void *env);
+void *hwbuffer_lookup(const char *name);
+void hwbuffer_acquire(HwBuffer *b);
+void hwbuffer_release(HwBuffer *b);
+int hwbuffer_pixels(HwBuffer *b, HwPixels *out);
+void hwbuffer_pixels_done(HwBuffer *b);
+// externaltex.c (macOS on arm64): GL_TEXTURE_EXTERNAL_OES and EGLImages of AHardwareBuffers, on ANGLE. function: what
+// takes the place of the library's of that name, called with gles_lock held, or NULL. egl: the same of EGL, called
+// without it. string: a glGetString answer with what this adds. context: a new context, given back, and the one it
+// shares with; with gles_lock held.
+void *externaltex_function(const char *name);
+void *externaltex_egl(const char *name);
+const unsigned char *externaltex_string(unsigned name, const unsigned char *s);
+#if defined(__APPLE__) && defined(__aarch64__)
+void *externaltex_context(void *egl, void *share);
+void *externaltex_display_end(void);     // the display ends, and its contexts with it: under gles_lock. What it returns is for
+void externaltex_images_free(void *all);  // this, which calls Java: not under it
+#else
+static inline void *externaltex_context(void *egl, void *share) { (void)share; return egl; }
+static inline void *externaltex_display_end(void) { return NULL; }
+static inline void externaltex_images_free(void *all) { (void)all; }
+#endif
 // assets.c: libandroid's AAssetManager_*, AAsset_*, AAssetDir_*, through dev.apksim.NativeAssets. Init takes a JNIEnv *.
 void assets_init(void *env);
 void *assets_lookup(const char *name);
@@ -201,6 +228,7 @@ int nativegl_binds(const char *name);      // whether an import of this gl* or e
 int nativegl_load(void);                   // loads it, once; 0 if there is none or it cannot be
 const char *nativegl_problem(void);        // why not, for the end of "NAME draws with OpenGL ES"
 int nativegl_current(void);                // whether native code has a context of it current on this thread
+void nativegl_error(int error);            // what the next eglGetError on this thread says; 0: what the library does
 void *nativegl_surfaces_end(void);         // the display ends: takes every window surface off the list, for
 void nativegl_surfaces_free(void *all);    // this, which calls Java: not under gles_lock
 #else
