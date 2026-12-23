@@ -2821,9 +2821,28 @@ public class Host {
     }
   }
 
-  /** A key event to its window, unless leaving touch mode used it up (TouchMode.key: a device's early input stage). */
+  /**
+   * A key event to its window, unless leaving touch mode used it up (TouchMode.key: a device's early input stage). One
+   * that no view takes then moves the focus. Not a pasted one (sendChar): an IME's text moves nothing.
+   */
   private static void sendKeyEvent(View root, KeyEvent k) {
-    if (!TouchMode.key(root, k)) root.dispatchKeyEvent(k);
+    if (TouchMode.key(root, k) || root.dispatchKeyEvent(k)) return;
+    if (k.getAction() == KeyEvent.ACTION_DOWN && (k.getFlags() & KeyEvent.FLAG_KEEP_TOUCH_MODE) == 0) moveFocus(root, k);
+  }
+
+  /**
+   * An arrow or Tab moves the focus between views (issue 1221), by ViewRootImpl's own last step for a key:
+   * ViewPostImeInputStage.performFocusNavigation, which dispatching to the views directly goes past. Nothing for other
+   * keys, nor when the key closed its window.
+   */
+  private static void moveFocus(View root, KeyEvent k) {
+    Object vri = root.getViewRootImpl();
+    if (vri == null) return;
+    for (Object stage = ReflectionHelpers.getField(vri, "mFirstPostImeInputStage"); stage != null; stage = ReflectionHelpers.getField(stage, "mNext")) {
+      if (!stage.getClass().getSimpleName().equals("ViewPostImeInputStage")) continue;
+      ReflectionHelpers.callInstanceMethod(stage, "performFocusNavigation", ReflectionHelpers.ClassParameter.from(KeyEvent.class, k));
+      return;
+    }
   }
 
   private static int metaSide(int mask) {

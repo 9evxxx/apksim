@@ -243,6 +243,8 @@ each one's `mAddedTouchMode`, which the first traversal applies. A test run's ne
 left (`TouchMode.start`; a device keeps it across tests and `am instrument` runs: checked on API 31 ATD and 36
 emulators, which start a fresh boot in touch mode). `TouchModeInputTest` (9; all pass on both emulators, with one test
 and one assertion gated to API 36: on API 31 setInTouchMode and a key reached only the focused window at once).
+An arrow or Tab no view takes moves the focus (issue 1221), through ViewRootImpl's own `performFocusNavigation`, which the
+direct dispatch also bypassed. Test runs do not move the focus yet. `scripts/focus-check.py` on `testapks/focus-fixture`.
 `screenreader [on|off|status|next|previous|first|last|focus|activate|traversal|log [N|clear]|outline on|off]` (`ScreenReader`,
 issue 805): an opt-in screen reader for testing accessibility without a device. `on` makes AccessibilityManager report what it
 does under TalkBack (`isEnabled`, `isTouchExplorationEnabled`, one enabled spoken-feedback service, state and touch-exploration
