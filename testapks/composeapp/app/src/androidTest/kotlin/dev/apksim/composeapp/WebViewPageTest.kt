@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -204,6 +205,28 @@ class WebViewPageTest {
     assertEquals("\"Again\"", evaluate(web, "document.title"))
     onMain { web.stopLoading() }
     assertEquals("a stop with nothing loading is silent", 2, heard.count { it.startsWith("finished") })
+  }
+
+  /** A page given as text has the cookies of the address it is said to be from, without the permission for the network too. */
+  @Test fun aTextSharesItsCookiesWithTheApp() {
+    val cookies = CookieManager.getInstance()
+    cookies.setCookie("https://local.invalid/", "app=1")
+    val web = web()
+    load(web, "<script>document.cookie = 'page=2; path=/'</script>", "https://local.invalid/")
+    assertEquals("\"app=1; page=2\"", evaluate(web, "document.cookie.split('; ').sort().join('; ')"))
+    waitFor("the page's cookie") { cookies.getCookie("https://local.invalid/") == "app=1; page=2" }
+  }
+
+  /** Twice, as whichever runs second would find what the other left. */
+  @Test fun aTextLeavesNoCookies() = leavesNoCookies()
+
+  @Test fun aTextLeavesNoCookiesEither() = leavesNoCookies()
+
+  private fun leavesNoCookies() {
+    val web = web()
+    load(web, "<script>var had = document.cookie; document.cookie = 'left=1; path=/'</script>", "https://local.invalid/")
+    assertEquals("\"\"", evaluate(web, "had"))
+    waitFor("the page's cookie") { CookieManager.getInstance().getCookie("https://local.invalid/") == "left=1" }
   }
 
   /** What an AndroidView's update does when it runs twice in a row: the last page is the one there. */
