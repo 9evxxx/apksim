@@ -372,8 +372,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
     emoji. Typed into TU Expense's search field and LocalSend's Send > Text dialog too (screenshots looked at, 2026-12-21).
   - *Semantics*: the first `nodes`, `tap-text`, `ui` or `wait until` turns accessibility on in the app and waits for the tree (control-commands.md, `LateTrees`).
     LocalSend's journey (`scripts/journeys/localsend/send.json`) passes by its labels.
-  - *Not done*: a descriptor that is ready on the main ALooper (the engine's tasks are a timerfd there) is a message to the main Looper, which waits for
-    Host's next vsync line while something animates, and a frame takes several: animations miss frames. Vulkan: the engine asks `dlopen` for `libvulkan.so`, gets NULL and draws with GLES; TU Expense's llama.cpp
+  - *Pace*: a frame crosses the main ALooper three or four times (the engine's tasks are a timerfd there), begins at an AChoreographer callback and ends in
+    `eglSwapBuffers`; each of the three has to be quick and on Host's grid (`alooper.c` below, "Native EGL", host.md `NativeVsync`). Frames on pace (`frames`: at most 9.5 ms after the one before), before and after, three interleaved
+    runs each on an M-series Mac at load 4-18: LocalSend's list dragged 64-86% and 96-97%, Trudido 66-85% and 90-99%, the fixture's list 84-90% and 94-96%, its animation 67-72% and 99%
+    (120.0 fps, p95 9.0-9.2 ms).
+    What is left per frame is mostly the read back in `eglSwapBuffers`: 2.3 ms at the median on LocalSend.
+  - *Not done*: Vulkan: the engine asks `dlopen` for `libvulkan.so`, gets NULL and draws with GLES; TU Expense's llama.cpp
     plugin imports six `vk*` functions, which the app never calls (open-work.md).
   - *Debug builds* (Dart's JIT; `flutter run`, `flutter attach`, hot reload and hot restart: adb.md "Installing another build of the running app", checked by `scripts/flutter-run-check.py`). The engine starts Dart's VM with `--no_write_protect_code`,
     code pages writable and executable at once, and macOS refuses those: "mmap failed: 13 (Permission denied)", exit 134. The VM can also flip its
@@ -523,9 +527,21 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   message to that Looper (`NativeLoopers`) that runs the ready callbacks there, then waits for it before polling
   again (a message a test reset dropped is posted again after a second; a looper that quit stops its watcher). An fd
   closed without `removeFd` is forgotten, as epoll forgets it. `ALooper_pollOnce` on a Java-backed looper's own
-  thread also works, beside the watcher (unusual on a device). Not done: `ALooper_addFd` of an epoll fd,
-  `AChoreographer`, `AInputQueue`. `NativeLoaderTest`'s looper tests check a native thread (timerfd, idents, wake),
-  the main thread and a HandlerThread.
+  thread also works, beside the watcher (unusual on a device). The main thread's message also wakes Host's loop
+  (host.md), so it runs at once while the screen animates. Not done: `ALooper_addFd` of an epoll fd, `AInputQueue`.
+  `NativeLoaderTest`'s looper tests check a native thread (timerfd, idents, wake), the main thread and a HandlerThread;
+  `scripts/native-pace-check.py` how soon a callback runs in a running instance (a test run has no frame loop).
+  - `AChoreographer` (getInstance; postFrameCallback, 64 and the delayed ones; postVsyncCallback with one frame timeline;
+    refresh rate callbacks): one per thread with a looper. The main thread's callbacks run at Host's vsync, after its frame (`NativeVsync`); another
+    thread's at the next line of the same grid, which its own `ALooper_pollOnce` or, for a Java looper, the watcher waits for; in a test run the main
+    thread's too, as no frame loop runs there. A thread Java has not seen is attached once, until it ends, to ask for that line and for the rate,
+    or to post to the main thread's (attached and detached for each post before: 28-134 us, now 1-2). When frames follow a display (the window's, a viewer's) the line is that
+    display's vsync, and one before the 120 Hz budget is skipped, as `Host.vsyncFrameAt` does (`next_vsync`, `NativeVsync.step`): it stepped by 1/120 s whatever the display, and a native
+    thread got 120 callbacks a second on a 60 Hz display, half of them off its vsyncs, and 240 on a 240 Hz one (`choreographer-check.sh`). Frame times are CLOCK_MONOTONIC. A Flutter engine that does not find these uses Java's
+    Choreographer, whose frame times are on the app's clock: each vsync looked 38 hours late to it (`flutter-check.py`'s `vsync_clock`), now 0-2 ms.
+    A refresh rate callback is called once, as the display has one mode. Checked by three `NativeLoaderTest`s (`choreographer` in `loaderfixture.c`: a native
+    thread, the main thread, a HandlerThread), `native-pace-check.py` and `flutter-check.py`; not compared with a device. Not done: `ASurfaceControl` and
+    choosing among timelines. Java's own `Choreographer` on a HandlerThread in a test run is untouched, and runs unpaced there.
 - JNA and libffi (PR 830; an app using JNA with Rust UniFFI and SQLCipher reaches its welcome screen): JNA picks its
   library from `System.getProperty`, so the translator sends app code's calls of it from `com.sun.jna.*` classes to
   `AppProperties` (`os.name` Linux, `os.arch` aarch64 or x86_64 for the APK's ABI, `java.vm.name` Dalvik, and others
@@ -718,9 +734,14 @@ native code (issues 899 and 1010), which makes its context and draws into a view
 - *Opaque means opaque*: an RGBX buffer, and any frame for an opaque SurfaceView or TextureView (the default for both), is handed over with its alpha
   set to 255 (`covers`), as players leave X at 0 and a game may clear to alpha 0. `Bitmap.setHasAlpha(false)` alone did not do: the pixels were copied
   with the alpha they had. It is done in the loop that turns the frame over, which takes no longer for it (0.24 ms for 822x1782).
-- *A window surface is a pbuffer* of the window's size. `eglSwapBuffers` reads it back (`glReadPixels`, the context's state left as it was), turns it over, posts it,
-  waits for the display's next frame (`--max-fps`; not in a test run or at swap interval 0) and takes the window's new size, if it has one. Surfaces and windows are counted, as a surface can be destroyed while another thread swaps it. The last user destroys the pbuffer (unless the display ended first): a swap that
+- *A window surface is a pbuffer* of the window's size. `eglSwapBuffers` reads it back (`glReadPixels`, the context's state left as it was), turns it over, queues it
+  and takes the window's new size, if it has one. Surfaces and windows are counted, as a surface can be destroyed while another thread swaps it. The last user destroys the pbuffer (unless the display ended first): a swap that
   takes the window's new size after `eglDestroySurface` has put a new one there, which leaked, and destroyed the old one twice (EGL_BAD_SURFACE after a swap that succeeded).
+- *One picture per vsync*: a window holds the picture shown and one queued, and each of Host's vsyncs shows the queued one (`NativeWindows.latch`), as a device's BufferQueue does. A swap
+  whose window still has one queued waits for that vsync (two frames at most, never on the main thread, not at swap interval 0; a test run shows each at once). Before, a swap slept to a
+  frame clock of its own, and two pictures that fell between two of Host's frames were one shown and one lost. It costs up to a frame of latency.
+  A queued picture that a Canvas, Java's EGL or a codec has since drawn over is not shown (`VideoSurfaces.turn`): those publish at once, and it would come after them.
+  Only a view's window has vsyncs: a swap to an ImageReader or to a SurfaceTexture no view shows returns once its frame is in their queue (media.md "Video"), as a device's never waits for the display there.
 - *What differs from ANGLE's own answer*: one display (ANGLE's Metal one), whose users are counted as by Android's libEGL (`gles_initialize`, `gles_terminate` in jnigraphics.c, for Java's EGL14 too, on both hosts):
   only the last `eglTerminate` reaches the library, and it frees the contexts and window surfaces that are left (a thread that ends lets go of its context first, by a pthread key older than ANGLE's, `thread_ended`: ANGLE on a Mac hears nothing of it, and does not end a display with a context current;
   the destructors of an app's own keys come after, and their GL calls answer as with no context);
@@ -751,7 +772,7 @@ native code (issues 899 and 1010), which makes its context and draws into a view
 - *No Java call under the GL lock*, nor under nativegl.c's own (which is taken inside it): a collection may wait for a Java thread that holds or wants it.
 - *Checks*: `NativeEglTest` (`eglfixture.c`; in `native-loader-check.sh`, skipped with a line where there is no library): a pbuffer, a program, ten and eleven arguments,
   window frames in a TextureView, an odd fixed size, alpha 0 in an opaque view, software buffers (RGBA and RGBX), a render thread, two users of the display, what the last one leaves, Java's window as native code ends it, a picture still being read, a pending exception of the app's, one window for one Surface (its size and format, two EGL surfaces on it, four threads), 200 surfaces destroyed during a swap, multisampled and invalidated framebuffers (they failed before `msaaresolve.c`). `scripts/native-gl-check.py` (by hand): the test app's
-  `apksim://nativegl` in a running instance, its pixels, 120 frames a second, a rotation, back and again. `native-stubs-check.py` has the stubs' side.
+  `apksim://nativegl` in a running instance, its pixels, 120 frames a second, a rotation, back and again, and a view that native code and a Canvas draw in one turn. `native-stubs-check.py` has the stubs' side.
 - *Not done*: Linux (Mesa is there for Java only: the names stay missing imports). The frame is read back on the thread that swaps, and there is one lock for all contexts, so an engine's IO thread waits for its raster thread. Android's native fences, window colour spaces. A pbuffer's EGL_WIDTH is 0 until something is drawn into it
   (ANGLE's; a window's is right). Frames for an ImageReader's Surface, a lone SurfaceTexture's (media.md "Video") and an encoder's arrive, with `eglPresentationTimeANDROID`'s time (media.md "Encoders"; `MediaCodecsTest`). Java's EGL14 in a plain launch is still a stand-in beside a real native EGL
   unless `--gles on`. Not compared with a device.

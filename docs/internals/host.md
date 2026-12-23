@@ -287,6 +287,24 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   state set after the launch is not replayed; the flight recorder starts empty; crawl.py
   and fleet.py treat the relaunched app as the same instance without knowing it restarted.
 
+- `NativeVsync`: Host's vsyncs for native code: AChoreographer's callbacks on the main thread (native.md `alooper.c`) and the pictures a native window has queued
+  (`NativeWindows`, native.md "Native EGL"). What is asked for here counts as a pending vsync wherever the loop looks at the Choreographer's (`vsyncWanted`). The turn that
+  reaches the line first makes each window's next picture the shown one (`latch`), then steps the clock, draws, and runs the callbacks last, with the line's exact time on
+  System.nanoTime(). A callback asked for during the step is for the line after (`servedMs`: without it one line was served twice, 1 ns apart).
+  Callbacks taken by a turn that threw before it ran them are asked for again (`turnThrew`; only with `-Dapksim.crashes=log` does the loop go on): an engine
+  that asks for its next frame only from the last one's callback, as Flutter's does, stopped drawing for good.
+- One clock reading (`turnNanos`) says whether a turn has reached the display's vsync, for the app's clock and for native code alike. Read twice, a turn that a wake
+  began microseconds before the vsync could serve native code and use the vsync up, and the Java Choreographer's frame waited for the next. A vsync that came during a
+  turn begun before it runs at once in the next turn (`paceInner`), where it was skipped before. From the code: neither was reproduced.
+- A ready descriptor on the main thread's ALooper wakes the loop (`NativeLoopers.post`). Before, its message waited for the next frame line while anything animated:
+  2.3 ms at the median and 7.9 at p90 on the Flutter fixture's list, now 0.03 and 0.08, and a Flutter frame needs three or four of them one after another. So the loop
+  turns between two lines, and a timed drag's move goes out only on a turn that reaches one (`moveDue`).
+- *Unbuffered touches*: a view that called `requestUnbufferedDispatch` for the touch (a FlutterView does) gets a timed drag's moves 3.5 ms after each vsync, as a device
+  hands them over when its screen reports them. An engine that asks for a frame when a move arrives otherwise drew every second one: LocalSend's list was on pace for 47%
+  of its frames with moves only at the vsync, for 98-99% with this. Read once after the DOWN; views that did not ask get their moves at the vsync as before.
+  The request is forgotten before each DOWN, as ViewRootImpl does before each event: one made on a MOVE (a FlutterView makes them) otherwise held for the next gesture,
+  whichever view of the window that was on (`native-pace-check.py --case touch`).
+
 ## Rules
 - Robolectric's looper clock has **1 ms resolution and drops fractions**. Always advance by whole ms (see
   `Host.run`).
@@ -311,6 +329,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   aligns real-time wakes to the exact nanosecond grid (`k * 1e9 / 120`, avoiding the 9 ms quantization step while the
   looper clock still advances whole ms) and uses `parkPrecisely` (kernel park for most of the interval, finishing the
   last ~0.25 ms without macOS's ~0.5-1.5 ms timer-coalescing overshoot) while animating.
+- Native code gets a vsync's time on CLOCK_MONOTONIC, converted from System.nanoTime() (`alooper.c` `from_java_time`), never the app's uptime: on a Mac the two host
+  clocks differ by the time it has slept, and the app's own is a third. Java's `Choreographer` still hands out the app's clock, which only moves with the loop.
 - Phone, foldable and tablet report a 24 dp status bar (taller for a top cutout) and 24 dp gesture-nav inset (Robolectric's `SystemUi`, set
   in `SystemBars.apply`; desktop and TV have none; `--status-bar`/`--nav-bar` and `bars` override it per bar, and a bar
   the app hides reports 0), and `useDeviceGestureThresholds` replaces Robolectric's 16 dp touch slop with the framework's 8 dp.
@@ -326,4 +346,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   listener hears of an extra change and a standby has done it before the launch; flags are added once, and only
   missing values are filled, so what a test sets through `ShadowDisplay` stays. `Display.getShape` is made when asked
   (`SkinShape.shape`: the skin's rounded rectangle, a watch's circle, else the rectangle). Not simulated: product information and the
-  display topology (null, as their documentation allows), HDR output, a mode to switch to (the one mode says 60 Hz, whatever the frame rate is).
+  display topology (null, as their documentation allows), HDR output, a mode to switch to.
+  The one mode says 120 Hz, the rate frames are drawn at (`Features.displayHz`), and the presentation deadline follows from it; until 2026-12-21 it said Robolectric's 60, and an
+  engine or a list sized its work for frames twice as long as they were. A cap (`--max-fps`, `maxfps`) skips frames and does not change it, and neither does a
+  window on a slower monitor. A test run still says 60, as the emulators do.
