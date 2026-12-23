@@ -56,7 +56,7 @@ fake camera): an app's ImageReader, or a SurfaceTexture, shown by a view (`Video
 
 A software producer can lock the Surface of a registered texture. `ShadowSimSurface` uses the buffer
 size or the view size, widens the dirty region to the full frame and publishes on unlock through `VideoSurfaces`.
-This lets Rive Android 11.10.0 draw through its Canvas fallback after its native EGL probe fails.
+This lets Rive Android 11.10.0 draw through its Canvas fallback after its native EGL probe fails (looked at before native code had EGL: `nativegl.c`; not again since).
 View draws and bitmap copies pin the selected picture for the duration of the call. Hardware display lists and
 `Picture` recordings can still read the bitmap after draw returns. Keep the two latest distinct recorded frames
 pinned across producer updates, since HWUI can rasterize the preceding frame while the next is being recorded.
@@ -143,7 +143,7 @@ a SurfaceTexture's Surface with no view, of the encoder's size. Every producer e
   refuses it with a line that names the option.
 - Not done: `eglSwapBuffers` still succeeds on the Surface of a released encoder, where a device gives EGL_BAD_SURFACE; `repeat-previous-frame-after`, `max-fps-to-encoder`, `capture-rate`, `time-offset-us`, a suspension from a given time
   (`drop-start-time-us`). An app that passes its source through OpenGL as an external texture (`SurfaceTexture.updateTexImage`: Media3's
-  Transformer on a video, CameraX's effects) draws nothing on Linux; a Mac has those textures, for Java's GLES too (native.md "External textures"), but neither library was tried. CameraX's VideoCapture was not tried.
+  Transformer on a video, CameraX's effects) has those textures, in Java's GLES too (native.md "External textures"), but neither library was tried. CameraX's VideoCapture was not tried.
 
 Not done: HE-AAC, multichannel AAC and Opus encoders, and encoders of other types. `MediaCodecsTest`: tones by pitch, level and
 channel, pictures by colour after a muxer and a retriever, bit rates on noise, key frames, every listed setting opened, and an input
