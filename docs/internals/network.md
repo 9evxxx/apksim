@@ -226,7 +226,9 @@ too, and looks no name up itself.
   - `noServer` (an app without the INTERNET permission) lets the app answer and connects to nothing.
 - **Fetched here** (`PageFetch`): what WebKit hands over instead of connecting (webview.md "An app's own pages at localhost"). One request and one connection each, HTTP/1.1, gzip undone, by the same
   routes, recordings, rules and conditions, with its failures in the same place; `close` from any thread ends both. It may go to loopback (`localhost` at 127.0.0.1, then ::1) and to this Mac's own addresses, which are never recorded or
-  shaped. An https server there needs a certificate the JDK trusts (`--network-trust`): the Mac's keychain is not asked.
+  shaped. An https server there needs a certificate the JDK trusts (`--network-trust`). The Mac's keychain is not asked.
+  A server may refuse an upload before it has all the bytes. After a failed write, a reply already on the way still counts.
+  A redirect keeps the fragment for WebKit. Only the address without it matters to the proxy's memory.
 - **Where a page may go:** loopback addresses and this Mac's own are refused (WebKit goes to them without any proxy). A
   name that a lookup finds there is not: the app may use it too.
   `*.localhost` is 127.0.0.1 without a lookup, always. With `noNetwork` only that, mapped hosts and a replayed recording are

@@ -32,6 +32,7 @@ public final class PageFetch implements AutoCloseable {
 
   private final PageProxy proxy;
   private final PageProxy.Conn c = new PageProxy.Conn(null);
+  private volatile InputStream upstream;
 
   public PageFetch(PageProxy proxy) {
     this.proxy = proxy;
@@ -47,21 +48,31 @@ public final class PageFetch implements AutoCloseable {
     int port = m.group(3) == null || m.group(3).isEmpty() ? tls ? 443 : 80 : Integer.parseInt(m.group(3));
     InetAddress literal = PageProxy.literal(host);
     PageProxy.Way way = new PageProxy.Way(host, port, tls, Net.route(host), literal);
-    Socket up = proxy.reach(this.c, way);
+    Socket up = null;
     try {
-      InputStream in = new java.io.BufferedInputStream(Net.inputStream(up), 1 << 14);
+      up = proxy.reach(c, way);
+      InputStream in = upstream = new java.io.BufferedInputStream(Net.inputStream(up), 1 << 14);
       OutputStream out = Net.outputStream(up);
       out.write(head(ask, m, tls, port, body));
-      if (body != null) out.write(body);
-      out.flush();
+      IOException write = null;
+      try {
+        if (body != null) out.write(body);
+        out.flush();
+      } catch (IOException e) {
+        // A server may already have sent a 413 and stopped reading the upload.
+        if (body == null || c.closed()) throw e;
+        write = e;
+        up.setSoTimeout(2000);
+      }
       PageReader.Head head;
       do {
         head = PageReader.Head.read(in);
-        if (head == null) throw new EOFException("the server closed the connection without an answer");
+        if (head == null) throw write != null ? write : new EOFException("the server closed the connection without an answer");
       } while (head.first().matches("HTTP/1\\.[01] 1\\d\\d.*"));
+      if (write != null) up.setSoTimeout(0);
       return answer(head, ask.method(), in);
     } catch (IOException e) {
-      proxy.lost(c, way, e);
+      if (up != null) proxy.lost(c, way, e);  // reach records its own failures
       close();
       throw e;
     }
@@ -99,17 +110,17 @@ public final class PageFetch implements AutoCloseable {
       headers.merge(name, l.substring(colon + 1).strip(), (one, other) -> lower.equals("content-length") ? one : one + ", " + other);
     }
     InputStream from = none ? new ByteArrayInputStream(new byte[0]) : length == PageReader.CHUNKED ? new Chunks(in) : length < 0 ? in : new Some(in, length);
-    if (gzip) {
-      PushbackInputStream back = new PushbackInputStream(from);
-      int first = back.read();
-      if (first >= 0) back.unread(first);
-      from = first < 0 ? back : new GZIPInputStream(back, 1 << 13);
-    }
     InputStream whole = new FilterInputStream(from) {
       @Override public void close() {
         PageFetch.this.close();
       }
     };
+    if (gzip) {
+      PushbackInputStream back = new PushbackInputStream(whole);
+      int first = back.read();
+      if (first >= 0) back.unread(first);
+      whole = first < 0 ? back : new GZIPInputStream(back, 1 << 13);
+    }
     return new PageProxy.Answer(status, s.length > 2 ? s[2] : "", new LinkedHashMap<>(headers), whole);
   }
 
@@ -127,6 +138,7 @@ public final class PageFetch implements AutoCloseable {
 
   @Override public void close() {
     proxy.ends(c);
+    PageProxy.quiet(upstream);  // after the raw socket, so TLS cannot wait for its peer; the tap sees the end
   }
 
   /** As many bytes as were announced, or an error: what was cut must not look whole. */

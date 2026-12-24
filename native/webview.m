@@ -2527,8 +2527,11 @@ JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeTaskRedirect(JNIEnv *en
       [t->task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:code userInfo:@{NSURLErrorFailingURLErrorKey: t->url}]];
     };
     SEL go = NSSelectorFromString(@"_willPerformRedirection:newRequest:completionHandler:");
-    NSURL *to = [NSURL URLWithString:address];
-    if (!to || ofTheWeb(to)) to = webAddress(address, NULL);
+    NSString *target = address;
+    if (![target containsString:@"#"] && t->url.fragment != nil)
+      target = [target stringByAppendingString:[t->url.absoluteString substringFromIndex:[t->url.absoluteString rangeOfString:@"#"].location]];
+    NSURL *to = [NSURL URLWithString:target relativeToURL:t->url].absoluteURL;
+    if (!to || ofTheWeb(to)) to = webAddress(to.absoluteString ?: target, NULL);
     if (++t->led > 20 || !to || ![t->task respondsToSelector:go]) {
       if (to && t->led <= 20) fprintf(stderr, "[apksim] webview: this macOS's WebKit does not let a request to %s be led elsewhere\n", urlString(t->url).UTF8String);
       fail(t->led > 20 ? NSURLErrorHTTPTooManyRedirects : NSURLErrorBadURL);

@@ -392,15 +392,23 @@ final class PageReader {
 
   static String resolved(String from, String to) {
     try {
-      URI u = new URI(from).resolve(to);
+      // URI.resolve("?q") drops the last path segment. Queries in WebKit may also contain raw braces and pipes.
+      URI base = new URI(quoted(from));
+      String target = quoted(to);
+      URI u = target.startsWith("?") ? new URI(base.toString().split("[?#]", 2)[0] + target) : base.resolve(target);
       String scheme = u.getScheme().toLowerCase(Locale.ROOT), path = u.getRawPath();
       if (u.getHost() == null || !scheme.startsWith("http")) return u.toString();
       // Written as `origin` is.
       return scheme + "://" + u.getHost().toLowerCase(Locale.ROOT) + (u.getPort() < 0 || u.getPort() == (scheme.equals("https") ? 443 : 80) ? "" : ":" + u.getPort())
-          + (path == null || path.isEmpty() ? "/" : path) + (u.getRawQuery() == null ? "" : "?" + u.getRawQuery());
+          + (path == null || path.isEmpty() ? "/" : path) + (u.getRawQuery() == null ? "" : "?" + u.getRawQuery())
+          + (u.getRawFragment() == null ? "" : "#" + u.getRawFragment());
     } catch (URISyntaxException | IllegalArgumentException e) {
       return to;
     }
+  }
+
+  private static String quoted(String url) {
+    return url.replace("|", "%7C").replace("{", "%7B").replace("}", "%7D").replace(" ", "%20");
   }
 
   /** As much as `length` says, as it is. -1: until it ends. `to` null: nobody wants it. */

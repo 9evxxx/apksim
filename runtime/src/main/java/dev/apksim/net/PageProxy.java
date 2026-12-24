@@ -569,7 +569,8 @@ public final class PageProxy {
         c.giveUp();
         return;
       }
-      Conditions.sleep(Math.max(1, left / 1_000_000));
+      // A connect can become a TLS handshake, with a shorter deadline, while we sleep.
+      Conditions.sleep(Math.clamp(left / 1_000_000, 1, 250));
     }
   }
 

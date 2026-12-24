@@ -4,7 +4,6 @@ import android.net.Uri;
 import android.os.LocaleList;
 import dev.apksim.net.PageFetch;
 import dev.apksim.net.PageProxy;
-import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -113,6 +112,7 @@ final class PageHandled {
       a = fetch.answer(asWebKit(ask), body);
       String to = PageFetch.leads(ask, a);
       if (to != null) {
+        a.body().close();
         Mac.proxy.leads(ask, to);
         Mac.nativeTaskRedirect(key, a.status(), list(a.headers()), to);
         return LED;
@@ -160,17 +160,20 @@ final class PageHandled {
 
   private static int send(long key, PageProxy.Ask ask, PageProxy.Answer a, Map<String, String> headers, boolean main) throws IOException {
     boolean none = ask.method().equals("HEAD") || a.status() == 204 || a.status() == 304;
-    try (InputStream from = a.body(); InputStream in = new BufferedInputStream(from == null || none ? new ByteArrayInputStream(new byte[0]) : from, 1 << 16)) {
-      in.mark(1);
-      boolean empty = in.read() < 0;  // one that cannot be read at all is no answer
-      in.reset();
+    try (InputStream from = a.body()) {
+      // Only this scope closes the app's stream, including when the response has no body.
+      InputStream in = from == null || none ? InputStream.nullInputStream() : from;
+      // A buffered read may wait for the next chunk even with an entire event in hand.
+      byte[] piece = new byte[1 << 16];
+      int first = 0;
       Map<String, String> all = new LinkedHashMap<>(headers);
       if (value(all, "Content-Type").isEmpty() && a.status() != 204) {  // WebKit would take the page for a file
-        String type = empty ? "text/plain" : PageFiles.type(String.valueOf(Uri.parse(ask.url()).getPath()), in);
+        first = in.read(piece);
+        String type = first <= 0 ? "text/plain" : PageFiles.type(String.valueOf(Uri.parse(ask.url()).getPath()), new ByteArrayInputStream(piece, 0, first));
         all.put("Content-Type", main && type.equals("application/octet-stream") ? "text/plain" : type);
       }
       if (!Mac.nativeTaskAnswer(key, a.status(), list(all))) return 0;
-      byte[] piece = new byte[1 << 16];
+      if (first < 0 || first > 0 && !Mac.nativeTaskData(key, piece, first)) return 0;
       for (int n; (n = in.read(piece)) >= 0; ) if (n > 0 && !Mac.nativeTaskData(key, piece, n)) return 0;
     }
     return 0;

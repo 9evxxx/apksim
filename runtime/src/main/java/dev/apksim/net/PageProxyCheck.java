@@ -645,7 +645,9 @@ final class PageProxyCheck {
       PageProxy.Ask ask = new PageProxy.Ask(method, url, null, headers);
       PageProxy.Answer a = f.answer(ask, body);
       String to = PageFetch.leads(ask, a);
-      return a.status() + " " + (to != null ? "to " + to : new String(a.body().readAllBytes()));
+      try (InputStream in = a.body()) {
+        return a.status() + " " + (to != null ? "to " + to : new String(in.readAllBytes()));
+      }
     }
   }
 
@@ -702,6 +704,12 @@ final class PageProxyCheck {
     same("200 POST /head HTTP/1.1|Host: 127.0.0.1:" + plain + "|Accept-Encoding: gzip|Content-Length: 0|Connection: close", () -> fetched("POST", at + "/head", Map.of(), null), "a POST of nothing");
     byte[] much = new byte[3_000_000];
     same("200 " + sum(much), () -> fetched("POST", at + "/sum", Map.of(), much), "a long body");
+    int refuses = serve((s, in, out) -> {
+      while (!Net.readLine(in).isEmpty()) {}
+      out.write("HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n".getBytes());
+      out.flush();
+    });
+    same("413 ", () -> fetched("POST", "http://127.0.0.1:" + refuses + "/", Map.of(), much), "an answer before the upload ends");
     same("200 abcde", () -> fetched(at + "/chunks"), "chunks");
     same("200 to the end", () -> fetched(at + "/end"), "until it ends");
     same("200 /early 1", () -> fetched(at + "/early"), "after a word before the answer");
@@ -709,7 +717,9 @@ final class PageProxyCheck {
     same("200 ", () -> fetched("HEAD", at + "/a", Map.of(), null), "HEAD");
     same("200 " + "un".repeat(50_000), () -> fetched("http://127.0.0.1:" + zipped + "/"), "gzip is undone");
     same("200 ", () -> fetched("http://127.0.0.1:" + zipped + "/empty"), "and nothing is none");
-    same("302 to " + at + "/there?a=b", () -> fetched(at + "/go"), "where it leads");
+    same("302 to " + at + "/there?a=b#c", () -> fetched(at + "/go"), "a redirect keeps the fragment for the page");
+    same(at + "/sign/in?step=2#done", () -> PageReader.resolved(at + "/sign/in?step=1", "?step=2#done"), "a new query keeps the path");
+    same(at + "/login?q=%7B1%7D", () -> PageReader.resolved(at + "/s?f=a|b", "/login?q={1}"), "a relative address beside a raw query");
 
     System.out.println("== what goes wrong");
     broken(at + "/cut", null, "an answer that is cut");
@@ -731,6 +741,7 @@ final class PageProxyCheck {
     check(got(() -> "" + a.body().read()).contains("Exception"), "a read that waits ends with it");
     check(!hungUp.get(5, TimeUnit.SECONDS).isEmpty() && proxy.connections() == 0, "and so does the server's side; open now: " + proxy.connections());
     check(got(() -> f.answer(new PageProxy.Ask("GET", at + "/a", null, Map.of()), null).toString()).contains("Exception"), "one that has ended asks nobody");
+    check(proxy.connections() == 0, "a cancelled request does not leave a connection behind");
   }
 
   private static void asked() throws Exception {

@@ -323,7 +323,7 @@ class WebViewLocalhostTest {
     val server = server(asked) { a, _ ->
       when (a.path) {
         "/back" -> reply("", "302 Found", "Location: http://localhost/signed-in")
-        "/other" -> reply("", "302 Found", "Location: $other/there")
+        "/other" -> reply("", "302 Found", "Location: $other/there#section")
         "/app" -> reply("", "302 Found", "Location: app://done")
         else -> reply("<title>elsewhere</title><a id=a href=/back>back</a><a id=b href=/app>app</a><a id=c href=/other>other</a>")
       }
@@ -339,7 +339,8 @@ class WebViewLocalhostTest {
     assertEquals("elsewhere", evaluate(web, "document.title"))
     heard.clear()
     evaluate(web, "c.click()")
-    waitFor("the other") { heard.contains("finished $other/there") }
+    waitFor("the other") { heard.contains("finished $other/there#section") }
+    assertEquals("#section", evaluate(web, "location.hash"))
     assertEquals("other", evaluate(web, "document.title"))
     assertEquals(1, asked.count { it.path == "/there" })
     evaluate(web, "history.back()")
@@ -351,7 +352,7 @@ class WebViewLocalhostTest {
     assertTrue("$heard", heard.contains("to http://localhost/signed-in true"))
     if (nothingListens("http://localhost")) assertTrue("$heard", heard.contains("error http://localhost/signed-in -6 net::ERR_CONNECTION_REFUSED main"))
     assertTrue("${paths()}", "GET /signed-in" !in paths())
-    loads(web, "$other/there") { it.loadUrl("$server/other") }
+    loads(web, "$other/there#section") { it.loadUrl("$server/other") }
     assertEquals("other", evaluate(web, "document.title"))
     assertEquals(1, asked.count { it.path == "/there" })
     loads(web, "http://localhost/home")
@@ -361,7 +362,17 @@ class WebViewLocalhostTest {
   @Test fun whatNobodyWaitsForEnds() {
     val ended = java.util.concurrent.CountDownLatch(2)
     val server = server(CopyOnWriteArrayList()) { a, socket ->
-      socket.getOutputStream().write("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n".toByteArray())
+      val out = socket.getOutputStream()
+      out.write("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream\r\n".toByteArray())
+      val event = "data: first\n\n".toByteArray()
+      if (a.path == "/1") {
+        out.write("Transfer-Encoding: chunked\r\n\r\n${event.size.toString(16)}\r\n".toByteArray())
+        out.write(event)
+        out.write("\r\n".toByteArray())
+      } else {
+        out.write("Content-Encoding: gzip\r\n\r\n".toByteArray())
+        GZIPOutputStream(out, true).apply { write(event); flush() }
+      }
       socket.getOutputStream().flush()
       runCatching { socket.getInputStream().read() }  // until the page's end is closed
       ended.countDown()
@@ -374,6 +385,20 @@ class WebViewLocalhostTest {
     evaluate(web, "c.abort()")
     loads(web, "http://localhost/next")
     assertTrue("the server still has them", ended.await(10, java.util.concurrent.TimeUnit.SECONDS))
+  }
+
+  @Test fun anAppsStreamIsClosedOnce() {
+    val closes = java.util.concurrent.atomic.AtomicInteger()
+    val web = web { request ->
+      if (request.url.path != "/data") return@web text("<title>page</title>")
+      WebResourceResponse("text/plain", "utf-8", object : ByteArrayInputStream("body".toByteArray()) {
+        override fun close() { closes.incrementAndGet() }
+      })
+    }
+    loads(web, "http://localhost/")
+    assertEquals("body", later(web, "fetch('/data').then(r => r.text())"))
+    waitFor("the stream to close") { closes.get() > 0 }
+    assertEquals(1, closes.get())
   }
 
   @Test fun aFileIsForTheDownloadListener() {
