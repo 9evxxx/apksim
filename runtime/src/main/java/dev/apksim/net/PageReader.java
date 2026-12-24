@@ -25,9 +25,9 @@ final class PageReader {
   /** Which WebView a request is of: a header webview.m's rules put on it, which no server gets from here. */
   static final String TAG = "X-Apksim-View";
 
-  private static final Set<Integer> REDIRECTS = Set.of(301, 302, 303, 307, 308);
+  static final Set<Integer> REDIRECTS = Set.of(301, 302, 303, 307, 308);
   /** Of an app's answer: what this connection says for itself, and what Chromium does not take from there. */
-  private static final Set<String> NOT_THE_APPS = Set.of("content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "trailer",
+  static final Set<String> NOT_THE_APPS = Set.of("content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "trailer",
       "set-cookie", "content-encoding");
   /** A kept connection the server has not heard on for this long is not trusted with a request that cannot be sent twice. */
   private static final long FRESH = 1_000_000_000L;
@@ -140,7 +140,7 @@ final class PageReader {
     }
   }
 
-  private record Head(String first, List<String> lines) {
+  record Head(String first, List<String> lines) {
     static Head read(InputStream in) throws IOException {
       String first = DeviceProxy.line(in, 256 * 1024);  // an address may hold a whole picture
       if (first == null) return null;
@@ -184,7 +184,7 @@ final class PageReader {
     }
   }
 
-  private static final long CHUNKED = -2;
+  static final long CHUNKED = -2;
 
   /** Until the page or a server ends it. */
   void run() throws IOException {
@@ -275,7 +275,7 @@ final class PageReader {
     return true;
   }
 
-  private static String oneLine(String s) {
+  static String oneLine(String s) {
     return s == null ? "" : s.replaceAll("[\\x00-\\x1f\\x7f]+", " ");
   }
 
@@ -390,12 +390,12 @@ final class PageReader {
     return ended(rest, 0);
   }
 
-  private static String resolved(String from, String to) {
+  static String resolved(String from, String to) {
     try {
       URI u = new URI(from).resolve(to);
-      if (u.getHost() == null) return u.toString();
-      // Written as `origin` is.
       String scheme = u.getScheme().toLowerCase(Locale.ROOT), path = u.getRawPath();
+      if (u.getHost() == null || !scheme.startsWith("http")) return u.toString();
+      // Written as `origin` is.
       return scheme + "://" + u.getHost().toLowerCase(Locale.ROOT) + (u.getPort() < 0 || u.getPort() == (scheme.equals("https") ? 443 : 80) ? "" : ":" + u.getPort())
           + (path == null || path.isEmpty() ? "/" : path) + (u.getRawQuery() == null ? "" : "?" + u.getRawQuery());
     } catch (URISyntaxException | IllegalArgumentException e) {

@@ -83,6 +83,8 @@ final class SimWebView {
   private DownloadListener downloads;
 
   private Mac.Page page;     // null: no WKWebView yet
+  private Set<String> handled = Set.of();  // http, https: what it leaves to PageHandled, which only a new one changes
+  private Mac.Page before;   // the one it takes the place of, for a moment
   private boolean destroyed;
   private Runnable again;    // reload()
   private int loads;
@@ -243,7 +245,7 @@ final class SimWebView {
     if (w <= 0) w = dm.widthPixels;
     if (h <= 0) h = dm.heightPixels;
     readOpen();
-    page = Mac.create(this, webView, Math.min(w, MAX_SIDE), drawnHeight(w, h), openWidth, openHeight, density, settings.getUserAgentString(), dark());
+    page = Mac.create(this, webView, Math.min(w, MAX_SIDE), drawnHeight(w, h), openWidth, openHeight, density, settings.getUserAgentString(), dark(), handled, before);
     if (Color.alpha(background) < 255) Mac.nativeTransparent(page.id(), true);
     shown = focused = false;
     updateShown();
@@ -254,6 +256,12 @@ final class SimWebView {
   /** The WKWebView goes, the WebView stays (destroy(), or a test run's reset). */
   void end() {
     if (page != null) page.end().clean();
+    handled = Set.of();
+    drops(false);
+  }
+
+  /** `renews`: another takes its place. */
+  private void drops(boolean renews) {
     page = null;
     again = pageAgain = gone = null;
     form = pageForm = 0;
@@ -263,12 +271,50 @@ final class SimWebView {
     coming = null;
     target = next = null;
     text = null;
-    history.forgetItems();
+    history.forgetItems(!renews);
     answers.clear();
     inputDone = inputDrawn = 0;  // the next page counts from there
     handler.removeCallbacks(lost);
     input.reset();
     field.reset();
+  }
+
+  /** Another WKWebView for the next page: a scheme can be left to PageHandled only when one is made. The picture there is stays until then. */
+  private void renew(Set<String> handled) {
+    this.handled = handled;
+    if (page == null) return;
+    PageHistory.Entry to = next;
+    Runnable was = gone != null ? gone : pageAgain;
+    if (unfinished) {
+      String of = pageAt;
+      Mac.onMain(() -> finished(of));  // WebKit would say that the page there has ended
+    }
+    Mac.answerAll(page.id());
+    before = page;
+    drops(true);
+    next = to;
+    gone = was;  // where the load ends before its page: that one again, by its address
+    try {
+      page("loadUrl");
+    } finally {
+      before.end().clean();
+      before = null;
+    }
+  }
+
+  /**
+   * What the next page needs left to PageHandled: its scheme where it is at localhost and the app answers requests itself. What the page
+   * goes to by itself, and back and forward to it, stay in the view there is: a sign-in elsewhere finds its way back.
+   */
+  private Set<String> handles(boolean text, boolean own, String to) {
+    String scheme = scheme(to);
+    if (!text && asks() && internet() && !Mac.NO_NETWORK && PageHandled.itself(to)) {
+      if (handled.contains(scheme)) return handled;
+      Set<String> more = new java.util.TreeSet<>(handled);
+      more.add(scheme);
+      return more;
+    }
+    return own || !text && scheme.equals("about") ? handled : Set.of();
   }
 
   public void destroy() {
@@ -397,6 +443,25 @@ final class SimWebView {
   /** Pages have the web, or what the app answers in its place, which takes no permission. */
   private boolean reaches() {
     return internet() || asks();
+  }
+
+  /** A request goes to its server without anyone asking the app. On any thread. */
+  void leaves(String url) {
+    Mac.onMain(() -> {
+      if (client != null) client.onLoadResource(webView, url);
+    });
+  }
+
+  /** On any thread. */
+  void download(String url, String disposition, String type, long length) {
+    Mac.onMain(() -> {
+      if (page != null) downloads(url, disposition, type, length);
+    });
+  }
+
+  private void downloads(String url, String disposition, String type, long length) {
+    if (downloads == null) once("a download goes nowhere, as the app has set no DownloadListener: " + (url.length() > 200 ? url.substring(0, 200) + "..." : url));
+    else downloads.onDownloadStart(url, settings.getUserAgentString(), disposition, type, length);
   }
 
   /** Whether the page there or on its way is of this site ("https://host"). On any thread. */
@@ -542,6 +607,14 @@ final class SimWebView {
    */
   private void load(String call, byte[] data, String mime, String base, String shownUrl, String dataUrl, boolean needsWeb, long form, long item) {
     overtake();
+    Set<String> handles = handles(base != null, data == null || item != 0 || call.equals("window.open"), shownUrl);
+    if (!handles.equals(handled)) {
+      renew(handles);
+      if (data == null) {  // reload(), of a page whose client has come after it
+        load(call, shownUrl.getBytes(StandardCharsets.UTF_8), null, null, shownUrl, null, true, form, 0);
+        return;
+      }
+    }
     target = next;
     next = null;
     if (form != 0) again = sendsAgain(shownUrl, form);
@@ -579,6 +652,7 @@ final class SimWebView {
   /** What runs in each document before its own scripts. */
   private String script() {
     String objects = bridge.script();
+    if (!handled.isEmpty()) objects = objects == null ? PageScripts.BODIES : objects + ";" + PageScripts.BODIES;
     if (settings.getAllowFileAccessFromFileURLs() || settings.getAllowUniversalAccessFromFileURLs()) return objects;
     return objects == null ? PageScripts.NO_READING : objects + ";" + PageScripts.NO_READING;
   }
@@ -989,8 +1063,7 @@ final class SimWebView {
       }
       case Mac.EV_DOWNLOAD -> {
         if (web(scheme(s[0]))) Mac.saveCookies();
-        if (downloads == null) once("a download goes nowhere, as the app has set no DownloadListener: " + (s[0].length() > 200 ? s[0].substring(0, 200) + "..." : s[0]));
-        else downloads.onDownloadStart(s[0], settings.getUserAgentString(), s[1], s[2], n[2]);
+        downloads(s[0], s[1], s[2], n[2]);
       }
       case Mac.EV_INPUT -> {
         if (n[3] > 0) inputDone = n[3];  // the last there was: a picture taken since shows what came of it

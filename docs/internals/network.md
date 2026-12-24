@@ -224,6 +224,9 @@ too, and looks no name up itself.
     highest number there is, between two frames of the server's), so it opens another, and what is on its way there ends in peace.
   - Not read, so not asked about: relayed hosts, https to a name the JDK's TLS does not take, and what a WebSocket says (`asks(host, tls)` tells).
   - `noServer` (an app without the INTERNET permission) lets the app answer and connects to nothing.
+- **Fetched here** (`PageFetch`): what WebKit hands over instead of connecting (webview.md "An app's own pages at localhost"). One request and one connection each, HTTP/1.1, gzip undone, by the same
+  routes, recordings, rules and conditions, with its failures in the same place; `close` from any thread ends both. It may go to loopback (`localhost` at 127.0.0.1, then ::1) and to this Mac's own addresses, which are never recorded or
+  shaped. An https server there needs a certificate the JDK trusts (`--network-trust`): the Mac's keychain is not asked.
 - **Where a page may go:** loopback addresses and this Mac's own are refused (WebKit goes to them without any proxy). A
   name that a lookup finds there is not: the app may use it too.
   `*.localhost` is 127.0.0.1 without a lookup, always. With `noNetwork` only that, mapped hosts and a replayed recording are

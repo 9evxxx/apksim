@@ -181,6 +181,16 @@ public final class PageProxy {
     memory.anew(url);
   }
 
+  /** {@link PageFetch}'s answer to `from` leads to `to`, which the app is not asked about. */
+  public void leads(Ask from, String to) {
+    memory.leads(from, to);
+  }
+
+  /** Whether an answer just led there: once, for the request that follows. */
+  public boolean ledTo(Ask ask) {
+    return memory.ledTo(ask);
+  }
+
   /** Whether requests to `host` are asked about: not where WebKit goes by itself, or where a page's TLS is not ours. */
   public boolean asks(String host, boolean tls) {
     String h = name(host);
@@ -245,7 +255,10 @@ public final class PageProxy {
 
   /** A page's connection and the one to its server. */
   static final class Conn {
+    /** Null: {@link PageFetch}'s, which has the page's request already. */
     final Socket client;
+    /** It may go to this Mac, which a page reaches without the proxy. */
+    boolean here;
     final long began = System.nanoTime();
     private Socket up;
     private boolean closed;
@@ -313,7 +326,7 @@ public final class PageProxy {
 
     /** As {@link #close}, but the page sees an error: an answer that was cut must not look complete. */
     synchronized void reset() {
-      if (!closed) {
+      if (!closed && client != null) {
         try {
           client.setSoLinger(true, 0);
         } catch (IOException e) {
@@ -467,22 +480,24 @@ public final class PageProxy {
     boolean local = host.equals("localhost") || host.endsWith(".localhost");
     // A recording that is still being filled (--network-unmatched fetch:) asks real servers, after a lookup.
     boolean answered = Net.hostMap.containsKey(host) || Net.mode == Net.Mode.REPLAY && (!noNetwork || Net.fetched == null);
-    String no = way.literal != null && thisMac(way.literal) ? host + " is this Mac, which a page reaches without a proxy"
+    String no = !c.here && way.literal != null && thisMac(way.literal) ? host + " is this Mac, which a page reaches without a proxy"
         : noServer ? "the app has no INTERNET permission"
         : noNetwork && !local && !answered ? "no network (--no-network): " + host + " is neither a --network-host nor in a recording" : null;
     if (no != null) {
       failed(host, port, way.route, Reason.BLOCKED, no);
       throw new IOException(no);
     }
-    Failure just = justFailed(host, port, way.route);
+    Failure just = c.client == null ? null : justFailed(host, port, way.route);  // WebKit does not try again what PageFetch asks
     if (just != null) throw new IOException(just.message);
     c.within(setupMs);
     c.reaching = true;
     try {
       List<InetSocketAddress> at = new ArrayList<>();
       // Neither is looked up: the first is this Mac by definition, the engine knows where the second goes.
-      if (local) at.add(new InetSocketAddress(InetAddress.getByAddress(host, new byte[] {127, 0, 0, 1}), port));
-      else if (answered) at.add(InetSocketAddress.createUnresolved(host, port));
+      if (local) {
+        at.add(new InetSocketAddress(InetAddress.getByAddress(host, new byte[] {127, 0, 0, 1}), port));
+        if (c.here) at.add(new InetSocketAddress(InetAddress.getByAddress(host, new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), port));  // some servers have that one alone
+      } else if (answered) at.add(InetSocketAddress.createUnresolved(host, port));
       else for (InetAddress a : way.literal != null ? new InetAddress[] {way.literal} : InetAddress.getAllByName(host)) at.add(new InetSocketAddress(a, port));
       Socket raw = reach(c, at);
       c.reaching = false;
@@ -529,11 +544,38 @@ public final class PageProxy {
 
   /** The server of a request the app leaves to it, whoever that is by its certificate. */
   Socket reach(Conn c, Way way) throws IOException {
+    if (c.client == null) {
+      open.add(c);
+      if (way.tls && way.literal == null && !nameable(way.host)) {
+        String no = "Java's TLS takes no name like " + way.host;
+        failed(way.host, way.port, way.route, Reason.TLS, no);
+        ends(c);
+        throw new IOException(no);
+      }
+      Thread.ofVirtual().name("apksim-webview-conn").start(() -> watch(c));
+    }
     Socket raw = connected(c, way);
     Socket up = way.tls ? verified(c, raw, way, "http/1.1") : raw;
     c.due = 0;
     succeeded(c, way.host, way.port);
     return up;
+  }
+
+  /** `accept` may be waiting for a page without looking at the time. */
+  private void watch(Conn c) {
+    for (long due; !c.closed() && (due = c.due) != 0; ) {
+      long left = due - System.nanoTime();
+      if (left <= 0) {
+        c.giveUp();
+        return;
+      }
+      Conditions.sleep(Math.max(1, left / 1_000_000));
+    }
+  }
+
+  void ends(Conn c) {
+    open.remove(c);
+    c.close();
   }
 
   /** A server that was there ended the connection, or said nothing that could be read. */
@@ -839,13 +881,13 @@ public final class PageProxy {
   // ------------------------------------------------------------------ hosts
 
   /** A host as everything here names it: lower case, no brackets, no dot at the end. */
-  private static String name(String host) {
+  static String name(String host) {
     String h = host.toLowerCase(Locale.ROOT);
     if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1);
     return h.endsWith(".") ? h.substring(0, h.length() - 1) : h;
   }
 
-  private static InetAddress literal(String host) {
+  static InetAddress literal(String host) {
     try {
       return InetAddress.ofLiteral(host);
     } catch (IllegalArgumentException e) {

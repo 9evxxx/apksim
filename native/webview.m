@@ -58,6 +58,9 @@ enum {                 // the same numbers in Mac.java
   EV_FAILED_PART = 24,  // code | url, method, domain: something in the page did not load
   EV_DOWNLOAD = 25,     // bytes or -1 | url, Content-Disposition, MIME type: a file, which is not loaded
   EV_TASK = 26,         // its number | url, what it asks for of it (Range) or "": a file or content the page wants, answered by nativeTaskResponse, nativeTaskData and nativeTaskEnd
+  EV_WEB_TASK = 27,     // its number, 1: the page itself, 1: led there | url, method, then each header's name and value: the same of a web address (WebTasks)
+  EV_TASK_GONE = 28,    // its number: the page wants it no more
+  EV_FETCH = 29,        // | url, method, names and values: <a download> of such an address
 };
 
 enum { GOES_MAIN = 1, GOES_REDIRECT = 2, GOES_GESTURE = 4, GOES_HISTORY = 8, GOES_NEW_WINDOW = 16, GOES_FILE = 32 };  // EV_POLICY's, as in Mac.java
@@ -148,6 +151,20 @@ static NSArray<NSString *> *offFeatures(void) {
            @"DOMPasteAccessRequestsEnabled", @"InputTypeDateEnabled", @"InputTypeTimeEnabled", @"InputTypeDateTimeLocalEnabled", @"InputTypeMonthEnabled",
            @"InputTypeWeekEnabled", @"InputTypeColorEnabled", @"DataListElementEnabled", @"PictureInPictureAPIEnabled", @"AllowsPictureInPictureMediaPlayback",
            @"FullScreenEnabled"];
+}
+
+static NSArray *webkitFeatures(void);
+
+// Whether it is off by now, or this WebKit has none of that name.
+static BOOL turnOff(WKPreferences *p, NSString *name) {
+  SEL set = NSSelectorFromString(@"_setEnabled:forFeature:"), get = NSSelectorFromString(@"_isEnabledForFeature:");
+  if (![p respondsToSelector:set] || ![p respondsToSelector:get]) return NO;
+  for (id f in webkitFeatures()) {
+    if (![[f valueForKey:@"key"] isEqualToString:name]) continue;
+    ((void (*)(id, SEL, BOOL, id))objc_msgSend)(p, set, NO, f);
+    return !((BOOL (*)(id, SEL, id))objc_msgSend)(p, get, f);
+  }
+  return NO;
 }
 
 static NSArray *webkitFeatures(void) {
@@ -388,6 +405,12 @@ static NSString *site(NSString *host) {
     if (!everybodys((__bridge CFStringRef)some)) return some;
   }
   return host;
+}
+
+static BOOL sameOrigin(NSURL *a, NSURL *b) {
+  int usual[2] = {[a.scheme.lowercaseString isEqualToString:@"https"] ? 443 : 80, [b.scheme.lowercaseString isEqualToString:@"https"] ? 443 : 80};
+  return [a.scheme.lowercaseString isEqualToString:b.scheme.lowercaseString ?: @""] && [a.host.lowercaseString isEqualToString:b.host.lowercaseString ?: @""]
+      && (a.port ? a.port.intValue : usual[0]) == (b.port ? b.port.intValue : usual[1]);
 }
 
 static BOOL sameSite(NSURL *a, NSURL *b) {
@@ -695,6 +718,9 @@ static void evaluate(WKWebView *web, NSString *script, WKContentWorld *world, vo
   NSURL *url;
   long long view;
   BOOL page;                  // the page itself, not something in it
+  NSURLRequest *request;      // of a web address: what is asked for by now; else nil
+  NSData *body;               // what it sends, once Java has read it: WebKit forgets it on the way elsewhere
+  int led;                    // how often a server has led it elsewhere
   dispatch_semaphore_t room;  // for data on its way to this thread
 }
 @end
@@ -707,6 +733,14 @@ static PageTask *taskOf(long long key) {
   @synchronized(tasks) {
     return tasks[@(key)];
   }
+}
+
+static long long beginTask(PageTask *t) {
+  static long long numbers;
+  @synchronized(tasks) {
+    tasks[@(++numbers)] = t;
+  }
+  return numbers;
 }
 
 static void endTask(long long key) {
@@ -735,7 +769,6 @@ static void toTask(long long key, void (^what)(PageTask *t), dispatch_semaphore_
 @end
 @implementation PageTasks
 - (void)webView:(WKWebView *)w startURLSchemeTask:(id<WKURLSchemeTask>)task {
-  static long long numbers;
   NSURL *url = task.request.URL;
   if ([url.path isEqualToString:@"/apksim-refused"]) {  // PageScripts.NO_READING's
     [task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNoPermissionsToReadFile userInfo:nil]];
@@ -755,10 +788,7 @@ static void toTask(long long key, void (^what)(PageTask *t), dispatch_semaphore_
   t->view = view;
   t->page = page;
   t->room = dispatch_semaphore_create(8);
-  long long key = ++numbers;
-  @synchronized(tasks) {
-    tasks[@(key)] = t;
-  }
+  long long key = beginTask(t);
   emit(EV_RESOURCE, view, 0, 0, 0, @[urlString(url)]);
   emit(EV_TASK, view, key, page, 0, @[urlString(url), [task.request valueForHTTPHeaderField:@"Range"] ?: @""]);
 }
@@ -767,12 +797,57 @@ static void toTask(long long key, void (^what)(PageTask *t), dispatch_semaphore_
 }
 @end
 
+// An HTTP error, of the page itself (`method` nil) or of something in it.
+static void heard(long long view, NSURLResponse *response, NSString *method) {
+  NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+  if (![http isKindOfClass:NSHTTPURLResponse.class] || http.statusCode < 400) return;
+  NSMutableArray *what = [@[urlString(http.URL), method ?: @"GET", http.MIMEType ?: @"", http.textEncodingName ?: @""] mutableCopy];
+  [http.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id name, id value, BOOL *stop) { [what addObjectsFromArray:@[[name description], [value description]]]; }];
+  emit(EV_HTTP_ERROR, view, http.statusCode, !method, 0, what);
+}
+
+// url, method, then names and values.
+static NSArray<NSString *> *asks(NSURLRequest *r) {
+  NSMutableArray *all = [@[urlString(r.URL), r.HTTPMethod ?: @"GET"] mutableCopy];
+  [r.allHTTPHeaderFields enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) { [all addObjectsFromArray:@[name, value]]; }];
+  return all;
+}
+
+// http: or https: in a view whose page is at an address PageProxy never hears of (localhost) and whose app answers requests itself:
+// everything of that scheme comes here, whatever its host, and PageHandled.java asks the app and then the server.
+@interface WebTasks : NSObject <WKURLSchemeHandler> {
+ @public
+  long long view;
+}
+@end
+@implementation WebTasks
+- (void)webView:(WKWebView *)w startURLSchemeTask:(id<WKURLSchemeTask>)task {
+  PageTask *t = [PageTask new];
+  t->task = task;
+  t->request = task.request;
+  t->url = task.request.URL;
+  t->view = view;
+  t->page = [[task.request valueForHTTPHeaderField:@"Sec-Fetch-Dest"] isEqualToString:@"document"];
+  t->room = dispatch_semaphore_create(8);
+  emit(EV_WEB_TASK, view, beginTask(t), t->page, 0, asks(t->request));
+}
+- (void)webView:(WKWebView *)w stopURLSchemeTask:(id<WKURLSchemeTask>)task {
+  for (NSNumber *k in tasks.allKeys) {
+    if (tasks[k]->task != task) continue;
+    endTask(k.longLongValue);
+    emit(EV_TASK_GONE, view, k.longLongValue, 0, 0, nil);
+  }
+}
+@end
+
+static BOOL webIsOurs;  // while a view that has WebTasks is made
+
 // WebKit takes a handler for no scheme it loads itself, and asks its own class whether it does.
 static void filesAreTheApps(void) {
   Method m = class_getClassMethod(WKWebView.class, @selector(handlesURLScheme:));
   replace(m, ^id(IMP real) {
     return ^BOOL(id self, NSString *scheme) {
-      return [scheme.lowercaseString isEqualToString:@"file"] ? NO : ((BOOL (*)(id, SEL, NSString *))real)(self, @selector(handlesURLScheme:), scheme);
+      return [scheme.lowercaseString isEqualToString:@"file"] || (webIsOurs && [@[@"http", @"https"] containsObject:scheme.lowercaseString]) ? NO : ((BOOL (*)(id, SEL, NSString *))real)(self, @selector(handlesURLScheme:), scheme);
     };
   });
 }
@@ -844,6 +919,7 @@ typedef void (^Answer)(NSString *answer);
   NSURL *thereWith;            // the same of the page there: WebKit's reload sends them again, a page's own does not
   NSURL *again;                // where that was led elsewhere without them (`leaves:`): the app has heard of the request
   WKContentRuleList *rules;
+  NSArray<NSString *> *handled;  // http, https: whose requests come to WebTasks
   NSString *mark;              // its requests carry (nativeMark), and the name of the rules that see to it; nil: they do not
   CFAbsoluteTime changedAt;
   uint64_t lastHash, lookTurn, frames;
@@ -912,6 +988,20 @@ typedef void (^Answer)(NSString *answer);
   NSString *on = featureLeftOn(cfg.preferences);
   if (on) return [NSString stringWithFormat:@"this macOS's WebKit cannot be told to turn %@ off", on];
   if (![WKWebView instancesRespondToSelector:evaluateSelector()]) return @"this macOS's WebKit runs an app's scripts only as if the user had touched the page";
+  if (handled.count) {
+    // A service worker would ask past the handler, directly.
+    if (!turnOff(cfg.preferences, @"ServiceWorkersEnabled")) fprintf(stderr, "[apksim] webview: this macOS's WebKit cannot be told to turn service workers off: what one asks for goes past shouldInterceptRequest\n");
+    WebTasks *all = [WebTasks new];
+    all->view = ident;
+    webIsOurs = YES;
+    @try {
+      for (NSString *s in handled) [cfg setURLSchemeHandler:all forURLScheme:s];
+    } @catch (NSException *e) {
+      fprintf(stderr, "[apksim] webview: this macOS's WebKit does not leave localhost to the app: shouldInterceptRequest is not called for it\n");
+      handled = nil;
+    }
+    webIsOurs = NO;
+  }
   [cfg.userContentController addContentRuleList:ruleList];
   rules = ruleList;
   cfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;  // SimWebView.policy says whether they do
@@ -1451,6 +1541,10 @@ static BOOL onlyWebKitShows(NSString *type) {
 }
 
 - (void)fetches:(NSURLRequest *)request {
+  if ([handled containsObject:request.URL.scheme.lowercaseString] && [request.URL.host.lowercaseString isEqualToString:@"localhost"]) {  // WebKit would go there itself
+    emit(EV_FETCH, ident, 0, 0, 0, asks(request));
+    return;
+  }
   __weak SimWebView *me = self;
   [web startDownloadUsingRequest:request completionHandler:^(WKDownload *file) { file.delegate = me; }];
 }
@@ -1517,14 +1611,7 @@ static NSString *methodOf(id load) {
   }
 }
 
-// An HTTP error, of the page itself (`load` nil) or of something in it.
-- (void)heard:(NSURLResponse *)response of:(id)load {
-  NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-  if (![http isKindOfClass:NSHTTPURLResponse.class] || http.statusCode < 400) return;
-  NSMutableArray *what = [@[urlString(http.URL), load ? methodOf(load) : @"GET", http.MIMEType ?: @"", http.textEncodingName ?: @""] mutableCopy];
-  [http.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id name, id value, BOOL *stop) { [what addObjectsFromArray:@[[name description], [value description]]]; }];
-  emit(EV_HTTP_ERROR, ident, http.statusCode, !load, 0, what);
-}
+- (void)heard:(NSURLResponse *)response of:(id)load { heard(ident, response, load ? methodOf(load) : nil); }
 
 - (void)webView:(WKWebView *)w resourceLoad:(id)load didSendRequest:(NSURLRequest *)request {
   BOOL known = again && thePage(load) && [urlString(again) isEqualToString:urlString(request.URL)];
@@ -2204,8 +2291,9 @@ JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeFrameDone(JNIEnv *env, 
 }
 
 JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeCreate(JNIEnv *env, jclass c, jlong ident, jint w, jint h, jint openWidth, jboolean openHeight, jfloat density,
-                                                                 jstring juserAgent, jboolean dark) {
+                                                                 jstring juserAgent, jboolean dark, jobjectArray jhandled, jlong before) {
   NSString *userAgent = str(env, juserAgent);
+  NSArray<NSString *> *handled = strings(env, jhandled);
   onMain(^{
     whenReady(^{
       SimWebView *v = [SimWebView new];
@@ -2215,6 +2303,7 @@ JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeCreate(JNIEnv *env, jcl
       v->openWidth = openWidth;
       v->openHeight = openHeight;
       v->density = density;
+      v->handled = handled;
       NSString *why = [v create];
       if (why) {
         emit(EV_CRASHED, ident, 1, 0, 0, @[why]);
@@ -2222,6 +2311,10 @@ JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeCreate(JNIEnv *env, jcl
       }
       [v applyAgent:userAgent dark:dark];
       views[@(ident)] = v;
+      SimWebView *was = views[@(before)];
+      if (!was) return;
+      v->forms = was->forms;  // whose numbers Java still has; it is destroyed next
+      v->formOrder = was->formOrder;
     });
   });
 }
@@ -2361,7 +2454,9 @@ JNIEXPORT jboolean JNICALL Java_dev_apksim_webview_Mac_nativeTaskAnswer(JNIEnv *
   NSMutableDictionary *headers = [NSMutableDictionary dictionary];
   for (NSUInteger i = 0; i + 1 < list.count; i += 2) headers[list[i]] = list[i + 1];
   toTask(key, ^(PageTask *t) {
-    [t->task didReceiveResponse:[[NSHTTPURLResponse alloc] initWithURL:t->url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers]];
+    NSHTTPURLResponse *r = [[NSHTTPURLResponse alloc] initWithURL:t->url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+    if (t->request && !t->page) heard(t->view, r, t->request.HTTPMethod);  // _WKResourceLoadDelegate does not say it of these
+    [t->task didReceiveResponse:r];
   }, nil);
   return taskOf(key) != nil;
  }
@@ -2388,9 +2483,85 @@ JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeTaskEnd(JNIEnv *env, jc
       [t->task didFinish];
       return;
     }
-    NSString *domain = @"apksim.file";  // PageFiles.DOMAIN
-    if (!t->page) emit(EV_FAILED_PART, t->view, failed, 0, 0, @[urlString(t->url), @"GET", domain]);
+    NSString *domain = failed < 0 ? NSURLErrorDomain : @"apksim.file";  // PageFiles.DOMAIN
+    if (!t->page) emit(EV_FAILED_PART, t->view, failed, 0, 0, @[urlString(t->url), t->request.HTTPMethod ?: @"GET", domain]);
     [t->task didFailWithError:[NSError errorWithDomain:domain code:failed userInfo:@{NSURLErrorFailingURLErrorKey: t->url}]];
+  }, nil);
+ }
+}
+
+// What a page sends with a request, or null: there is none.
+JNIEXPORT jbyteArray JNICALL Java_dev_apksim_webview_Mac_nativeTaskBody(JNIEnv *env, jclass c, jlong key) {
+ @autoreleasepool {
+  PageTask *t = taskOf(key);
+  NSURLRequest *r = t ? t->request : nil;
+  NSData *body = r.HTTPBody ?: (t ? t->body : nil);
+  if (!body && r.HTTPBodyStream) {
+    NSMutableData *all = [NSMutableData data];
+    NSInputStream *in = r.HTTPBodyStream;
+    uint8_t piece[65536];
+    [in open];
+    for (NSInteger n; (n = [in read:piece maxLength:sizeof piece]) > 0;) [all appendBytes:piece length:(NSUInteger)n];
+    [in close];
+    body = all;
+  }
+  if (t) t->body = body;
+  jbyteArray out = body ? (*env)->NewByteArray(env, (jsize)body.length) : NULL;
+  if (out) (*env)->SetByteArrayRegion(env, out, 0, (jsize)body.length, body.bytes);
+  return out;
+ }
+}
+
+// The server leads it to `to`. As a browser: a form's answer is then got, not posted again, and another site hears nothing that was for the first.
+// WebKit asks about the page's own way there as about any (decidePolicyForNavigationAction:), and EV_WEB_TASK follows once it may go.
+JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeTaskRedirect(JNIEnv *env, jclass c, jlong key, jint status, jobjectArray jheaders, jstring jto) {
+ @autoreleasepool {
+  NSArray<NSString *> *list = strings(env, jheaders);
+  NSString *address = str(env, jto);
+  NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+  for (NSUInteger i = 0; i + 1 < list.count; i += 2) headers[list[i]] = list[i + 1];
+  toTask(key, ^(PageTask *t) {
+    void (^fail)(NSInteger) = ^(NSInteger code) {
+      endTask(key);
+      if (!t->page) emit(EV_FAILED_PART, t->view, code, 0, 0, @[urlString(t->url), t->request.HTTPMethod ?: @"GET", NSURLErrorDomain]);
+      [t->task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:code userInfo:@{NSURLErrorFailingURLErrorKey: t->url}]];
+    };
+    SEL go = NSSelectorFromString(@"_willPerformRedirection:newRequest:completionHandler:");
+    NSURL *to = [NSURL URLWithString:address];
+    if (!to || ofTheWeb(to)) to = webAddress(address, NULL);
+    if (++t->led > 20 || !to || ![t->task respondsToSelector:go]) {
+      if (to && t->led <= 20) fprintf(stderr, "[apksim] webview: this macOS's WebKit does not let a request to %s be led elsewhere\n", urlString(t->url).UTF8String);
+      fail(t->led > 20 ? NSURLErrorHTTPTooManyRedirects : NSURLErrorBadURL);
+      return;
+    }
+    NSMutableURLRequest *next = [t->request mutableCopy];
+    NSString *method = t->request.HTTPMethod ?: @"GET";
+    next.URL = to;
+    if (t->page) next.mainDocumentURL = to;
+    if ((status == 303 && ![@[@"GET", @"HEAD"] containsObject:method]) || ((status == 301 || status == 302) && [method isEqualToString:@"POST"])) {
+      next.HTTPMethod = @"GET";
+      next.HTTPBody = t->body = nil;
+      for (NSString *name in next.allHTTPHeaderFields.allKeys) if ([name.lowercaseString hasPrefix:@"content-"]) [next setValue:nil forHTTPHeaderField:name];
+    }
+    if (!sameOrigin(t->url, to)) {
+      for (NSString *name in @[@"Authorization", @"Proxy-Authorization", @"Cookie"]) [next setValue:nil forHTTPHeaderField:name];
+      NSURL *from = [NSURL URLWithString:[next valueForHTTPHeaderField:@"Referer"] ?: @""];
+      BOOL less = [from.scheme.lowercaseString isEqualToString:@"https"] && ![to.scheme.lowercaseString isEqualToString:@"https"];
+      if (from) [next setValue:less || !from.host ? nil : [NSURL URLWithString:@"/" relativeToURL:from].absoluteString forHTTPHeaderField:@"Referer"];
+    }
+    NSHTTPURLResponse *from = [[NSHTTPURLResponse alloc] initWithURL:t->url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+    ((void (*)(id, SEL, id, id, void (^)(NSURLRequest *)))objc_msgSend)(t->task, go, from, next, ^(NSURLRequest *r) {
+      toTask(key, ^(PageTask *t) {
+        if (!r) return;  // WebKit ends it
+        if (!ofTheWeb(r.URL)) {
+          fail(NSURLErrorUnsupportedURL);
+          return;
+        }
+        t->request = r;
+        t->url = r.URL;
+        emit(EV_WEB_TASK, t->view, key, t->page, 1, asks(r));
+      }, nil);
+    });
   }, nil);
  }
 }

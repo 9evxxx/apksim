@@ -165,7 +165,7 @@ final class PageFiles {
   }
 
   /** By the name, or else by how it begins. */
-  private static String type(String path, InputStream in) throws IOException {
+  static String type(String path, InputStream in) throws IOException {
     String name = path.substring(path.lastIndexOf('/') + 1), end = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
     String type = switch (end) {
       case "html", "htm" -> "text/html";

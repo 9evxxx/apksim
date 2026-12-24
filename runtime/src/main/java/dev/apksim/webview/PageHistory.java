@@ -115,11 +115,11 @@ final class PageHistory {
     index = entries.size() - 1;
   }
 
-  /** WebKit's list has gone with its page. */
-  void forgetItems() {
+  /** WebKit's list has gone with its page. `forms`: and webview.m's `forms`, too. */
+  void forgetItems(boolean forms) {
     for (Entry e : entries) {
       e.item = 0;
-      if (e.form != 0) e.form = -1;  // webview.m's `forms` went too
+      if (forms && e.form != 0) e.form = -1;
     }
     last = 0;
   }

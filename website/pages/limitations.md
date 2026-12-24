@@ -115,7 +115,8 @@ On an Apple Silicon Mac with macOS 14 or later, a `WebView` shows web addresses 
 
 What does not work yet:
 
-- **`shouldInterceptRequest` for some servers.** It is not called for `localhost`, `127.0.0.1`, this Mac's own addresses, IPv6 addresses and `https` names with an underscore, nor for sites that browsers know as https-only from a built-in list (`github.com`, every `.dev` name and many more). The log says so once. A site on that list sees one more header from such an app, `X-Apksim-View`. `data:` addresses, WebSockets and a service worker's `ServiceWorkerClient` are not asked about either.
+- **`shouldInterceptRequest` for some servers.** It is called for an app's own pages at `https://localhost` and `http://localhost` (Capacitor, Cordova), but not for `localhost` with a port, under `--no-network`, for `127.0.0.1`, this Mac's own addresses, IPv6 addresses and `https` names with an underscore, nor for sites that browsers know as https-only from a built-in list (`github.com`, every `.dev` name and many more). The log says so once. A site on that list sees one more header from such an app, `X-Apksim-View`. `data:` addresses, WebSockets and a service worker's `ServiceWorkerClient` are not asked about either.
+- **Cookies for pages at `localhost`.** What such a page asks of other servers carries no cookies yet, keeps none, and is sent without the CORS preflight a device makes first. It has no service worker.
 - **`Set-Cookie` in an answer of the app's** is ignored: use `CookieManager`.
 - **Video and audio by a `file:` address** (`<video src="file:///android_asset/...">`) do not play, except in a page that is itself one of the app's files.
 - **CORS for pages from files.** A script of a page from assets can read any server's answer, and what is in its frames. A device refuses both; stderr says so for an answer without `Access-Control-Allow-Origin`.

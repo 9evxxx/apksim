@@ -12,6 +12,7 @@ tests    WebViewPageTest: a page from memory with its callbacks in order, its sc
          clipboard. WebViewNavigationTest: where a page goes and what the app is asked and hears of it, many loads in a row.
          WebViewFilesTest: pages from the app's assets, resources, files and providers.
          WebViewInterceptTest: pages and their parts that the app answers itself (shouldInterceptRequest), of addresses no server has.
+         WebViewLocalhostTest: an app's own pages at https://localhost and http://localhost, and what they ask of servers.
          WebViewProviderTest too: the WebView's package, which apps ask for
 offline  the same under --no-network
 closed   in an app without the INTERNET permission (the test app with another name for it) nothing a page tries reaches a TCP and a UDP
@@ -54,6 +55,7 @@ FILES_TEST = "dev.apksim.composeapp.WebViewFilesTest"
 INPUT_TEST = "dev.apksim.composeapp.WebViewInputTest"
 NAVIGATION_TEST = "dev.apksim.composeapp.WebViewNavigationTest"
 INTERCEPT_TEST = "dev.apksim.composeapp.WebViewInterceptTest"
+LOCALHOST_TEST = "dev.apksim.composeapp.WebViewLocalhostTest"
 NETWORK_TEST = "dev.apksim.composeapp.WebViewNetworkTest"
 # The addresses the tests' pages name have nobody there, and no resolver is asked for them.
 UNREACHED = [a for h in ("example", "other", "bank", "no") for a in ("--network-host", f"{h}.invalid=127.0.0.1:1")]
@@ -115,6 +117,7 @@ def suite(out, name, *options, tests=f"{PAGE_TEST},{INPUT_TEST},{NAVIGATION_TEST
 
 def tests(out, port):
     suite(out, "tests", *UNREACHED, extras=REFUSED)
+    suite(out, "localhost", tests=LOCALHOST_TEST, least=11, skips=0)
 
 
 def offline(out, port):

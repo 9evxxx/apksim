@@ -37,7 +37,7 @@ public final class Mac {
   static final int EV_STATE = 1, EV_STARTED = 2, EV_COMMITTED = 3, EV_FINISHED = 4, EV_ERROR = 5, EV_POLICY = 6, EV_BRIDGE = 7, EV_EVAL = 8,
       EV_FRAME = 9, EV_SIZE = 10, EV_DIALOG = 11, EV_CRASHED = 12, EV_BLOCKED = 13, EV_STOPPED = 14, EV_INPUT = 15,
       EV_PAGE = 16, EV_COPIED = 17, EV_SAME = 18, EV_TAKE_FOCUS = 19, EV_STILL = 20, EV_PLACE = 21, EV_RESOURCE = 22,
-      EV_HTTP_ERROR = 23, EV_FAILED_PART = 24, EV_DOWNLOAD = 25, EV_TASK = 26;
+      EV_HTTP_ERROR = 23, EV_FAILED_PART = 24, EV_DOWNLOAD = 25, EV_TASK = 26, EV_WEB_TASK = 27, EV_TASK_GONE = 28, EV_FETCH = 29;
 
   static final int GOES_MAIN = 1, GOES_REDIRECT = 2, GOES_GESTURE = 4, GOES_HISTORY = 8, GOES_NEW_WINDOW = 16, GOES_FILE = 32;
 
@@ -150,6 +150,11 @@ public final class Mac {
     return all.toArray(String[]::new);
   }
 
+  /** The mark of a request of page `id`, or of that page itself. */
+  static String mark(long id, boolean main) {
+    return MARK + id + (main ? ".1" : ".0");
+  }
+
   /** The view a request is of by its mark, or null. After the last dot of one: 1 for the page itself. */
   static SimWebView marked(String mark) {
     if (mark == null || !mark.startsWith(MARK)) return null;
@@ -236,10 +241,12 @@ public final class Mac {
   /** A page for `v`: its id, and what ends it (once: from destroy(), or after the WebView was collected). */
   record Page(long id, Cleaner.Cleanable end) {}
 
-  static Page create(SimWebView v, Object webView, int width, int height, int openWidth, boolean openHeight, float density, String userAgent, boolean dark) {
+  /** `handled`: the schemes of the web whose requests are PageHandled's. `before`: the page this one takes the place of, which ends next, or null. */
+  static Page create(SimWebView v, Object webView, int width, int height, int openWidth, boolean openHeight, float density, String userAgent, boolean dark,
+      java.util.Set<String> handled, Page before) {
     long id = ids.getAndIncrement();
     views.put(id, new WeakReference<>(v));
-    nativeCreate(id, width, height, openWidth, openHeight, density, userAgent, dark);
+    nativeCreate(id, width, height, openWidth, openHeight, density, userAgent, dark, handled.toArray(new String[0]), before == null ? 0 : before.id());
     return new Page(id, cleaner.register(webView, () -> end(id)));
   }
 
@@ -364,6 +371,9 @@ public final class Mac {
             if (ev != null && views.containsKey(id)) onMain(() -> ev.callback().onReceiveValue(s[0]));
           }
           case EV_TASK -> PageFiles.start(v, key, s[0], s[1], n[3] != 0);
+          case EV_WEB_TASK -> PageHandled.start(v, id, key, s, n[3] != 0, n[4] != 0);
+          case EV_TASK_GONE -> PageHandled.gone(key);
+          case EV_FETCH -> PageHandled.file(v, id, s);
           case EV_STILL -> {
             if (v != null) v.still();
           }
@@ -417,7 +427,7 @@ public final class Mac {
   private static native void nativeFrameDone(long id);
 
   /** openWidth: pixels to lay the page out for where its view is as wide as the page, else 0. openHeight: as high as it. */
-  private static native void nativeCreate(long id, int width, int height, int openWidth, boolean openHeight, float density, String userAgent, boolean dark);
+  private static native void nativeCreate(long id, int width, int height, int openWidth, boolean openHeight, float density, String userAgent, boolean dark, String[] handled, long before);
 
   private static native void nativeDestroy(long id);
 
@@ -479,8 +489,14 @@ public final class Mac {
   /** The app's own answer. `headers`: names and values. */
   static native boolean nativeTaskAnswer(long key, int status, String[] headers);
 
+  /** What is sent with the request of an EV_WEB_TASK, or null. */
+  static native byte[] nativeTaskBody(long key);
+
+  /** The server's answer leads elsewhere: another EV_WEB_TASK of this number follows, or EV_TASK_GONE. */
+  static native void nativeTaskRedirect(long key, int status, String[] headers, String to);
+
   static native boolean nativeTaskData(long key, byte[] data, int length);
 
-  /** `failed`: 0, or one of PageFiles' reasons. */
+  /** `failed`: 0, one of PageFiles' reasons, or below 0 one of NSURLErrorDomain's. */
   static native void nativeTaskEnd(long key, int failed);
 }

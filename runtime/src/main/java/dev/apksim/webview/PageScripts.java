@@ -546,4 +546,58 @@ final class PageScripts {
           return to(what instanceof Request ? what.url : String(what)) === refused ? ask.call(self, refused) : ask.apply(self, arguments);
         }}.fetch;
       })()""";
+
+  /**
+   * For a view that has some of the web left to PageHandled: WebKit hands no Blob, File or FormData over with such a request, only text and bytes.
+   * So a page's fetch, XMLHttpRequest and sendBeacon have them read into bytes first, with the type they would have been sent as. Not what
+   * a worker or an HTML form sends, nor by a synchronous XMLHttpRequest, nor a beacon while the page is going.
+   */
+  static final String BODIES = """
+      (function () {
+        var ask = self.fetch, R = Request, X = XMLHttpRequest.prototype, open = X.open, send = X.send, header = X.setRequestHeader, abort = X.abort;
+        var beacon = navigator.sendBeacon, opened = new WeakMap();
+        function lost(body) { return body instanceof Blob || body instanceof FormData; }
+        self.fetch = {fetch(what, init) {
+          var own = init == null ? undefined : init.body, whole = own == null && what instanceof R && !what.bodyUsed && !/^(GET|HEAD)$/.test(what.method);
+          if (!lost(own) && !whole) return ask.apply(self, arguments);
+          return (async function () {
+            var r = new R(what, init), body = await r.arrayBuffer();
+            return ask.call(self, r.url, {method: r.method, headers: r.headers, body: body.byteLength ? body : undefined, mode: r.mode === 'navigate' ? 'same-origin' : r.mode,
+              credentials: r.credentials, cache: r.cache, redirect: r.redirect, referrer: r.referrer === 'about:client' ? undefined : r.referrer,
+              referrerPolicy: r.referrerPolicy, integrity: r.integrity, keepalive: r.keepalive, signal: r.signal});
+          })();
+        }}.fetch;
+        X.open = {open(method, url, later) {
+          opened.set(this, {later: arguments.length < 3 || !!later, typed: false});
+          return open.apply(this, arguments);
+        }}.open;
+        X.setRequestHeader = {setRequestHeader(name) {
+          var result = header.apply(this, arguments), o = opened.get(this);
+          if (o && String(name).toLowerCase() === 'content-type') o.typed = true;
+          return result;
+        }}.setRequestHeader;
+        X.abort = {abort() {
+          opened.delete(this);
+          return abort.apply(this, arguments);
+        }}.abort;
+        X.send = {send(body) {
+          var x = this, o = opened.get(x);
+          if (!lost(body) || !o || !o.later) return send.apply(x, arguments);
+          var r = new Response(body), type = r.headers.get('content-type');
+          r.arrayBuffer().then(function (bytes) {
+            if (opened.get(x) !== o) return;
+            if (type && !o.typed) header.call(x, 'Content-Type', type);
+            send.call(x, bytes);
+          });
+        }}.send;
+        if (beacon) navigator.sendBeacon = {sendBeacon(url, body) {
+          if (!lost(body)) return beacon.apply(navigator, arguments);
+          var r = new Response(body), type = r.headers.get('content-type') || '';
+          var simple = !type || /^(text\\/plain|application\\/x-www-form-urlencoded|multipart\\/form-data)/i.test(type);
+          r.arrayBuffer().then(function (bytes) {
+            return ask.call(self, url, {method: 'POST', body: bytes, headers: type ? {'Content-Type': type} : {}, mode: simple ? 'no-cors' : 'cors', credentials: 'include', keepalive: true});
+          }).catch(function () {});
+          return true;
+        }}.sendBeacon;
+      })()""";
 }
