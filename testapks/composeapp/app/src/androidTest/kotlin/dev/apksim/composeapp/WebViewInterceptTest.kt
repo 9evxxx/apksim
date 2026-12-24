@@ -316,6 +316,74 @@ class WebViewInterceptTest {
     assertEquals("bytes=8-", of("/ten").last().requestHeaders.entries.single { it.key.equals("Range", true) }.value)
   }
 
+  /** Whatever the app says of the part: Capacitor's 206 has the whole file, and one that is cut already is too short. */
+  @Test fun aPartTheAppSaysItself() {
+    fun ranged(size: Int, request: WebResourceRequest, type: String, stream: (from: Int, to: Int) -> InputStream): WebResourceResponse {
+      val (from, end) = Regex("bytes=(\\d+)-(\\d*)").find(request.requestHeaders.entries.single { it.key.equals("Range", true) }.value)!!.destructured
+      val to = end.toIntOrNull() ?: (size - 1)
+      return WebResourceResponse(type, null, 206, "Partial Content", mapOf("Accept-Ranges" to "bytes", "Content-Range" to "bytes $from-$to/$size"), stream(from.toInt(), to))
+    }
+    val clip = context.contentResolver.openInputStream(android.net.Uri.parse("content://${context.packageName}.shared/clip.mp4"))!!.use { it.readBytes() }
+    val ten = "0123456789".toByteArray()
+    // More than is read ahead to know a length: the clip and a box of nothing, from a stream that does not say how long it is.
+    val nothing = 70 shl 20
+    val box = java.nio.ByteBuffer.allocate(8).putInt(nothing).put("free".toByteArray()).array()
+    val zeros = object : InputStream() {
+      override fun read() = 0
+      override fun read(b: ByteArray, off: Int, len: Int) = len.also { b.fill(0, off, off + len) }
+    }
+    fun long() = java.io.SequenceInputStream(ByteArrayInputStream(clip + box), object : java.io.FilterInputStream(zeros) {
+      var left = nothing - 8
+      override fun read() = if (left > 0) 0.also { left-- } else -1
+      override fun read(b: ByteArray, off: Int, len: Int) = if (left == 0) -1 else super.read(b, off, minOf(len, left)).also { left -= it }
+    })
+    fun unsaid(bytes: ByteArray) = java.io.BufferedInputStream(ByteArrayInputStream(bytes))
+    fun pipe(bytes: ByteArray): InputStream {
+      val (read, write) = android.os.ParcelFileDescriptor.createPipe()
+      kotlin.concurrent.thread {
+        Thread.sleep(50)  // nothing is available at first
+        runCatching { android.os.ParcelFileDescriptor.AutoCloseOutputStream(write).use { it.write(bytes) } }
+      }
+      return android.os.ParcelFileDescriptor.AutoCloseInputStream(read)
+    }
+    val web = web { request ->
+      when (request.url.path) {
+        "/ten" -> ranged(10, request, "text/plain") { _, _ -> ByteArrayInputStream(ten) }
+        "/cut" -> ranged(10, request, "text/plain") { from, to -> ByteArrayInputStream(ten.copyOfRange(from, to + 1)) }
+        "/ten-unsaid" -> ranged(10, request, "text/plain") { _, _ -> unsaid(ten) }
+        "/cut-unsaid" -> ranged(10, request, "text/plain") { from, to -> unsaid(ten.copyOfRange(from, to + 1)) }
+        "/skipped" -> ranged(10, request, "text/plain") { from, _ -> ByteArrayInputStream(ten.copyOfRange(from, 10)) }
+        "/skipped-unsaid" -> ranged(10, request, "text/plain") { from, _ -> unsaid(ten.copyOfRange(from, 10)) }
+        "/whole.mp4" -> ranged(clip.size, request, "video/mp4") { _, _ -> ByteArrayInputStream(clip) }
+        "/unsaid.mp4" -> ranged(clip.size, request, "video/mp4") { _, _ -> unsaid(clip) }
+        "/pipe.mp4" -> ranged(clip.size, request, "video/mp4") { _, _ -> pipe(clip) }
+        "/long.mp4" -> ranged(clip.size + nothing, request, "video/mp4") { _, _ -> long() }
+        "/cut.mp4" -> ranged(clip.size, request, "video/mp4") { from, to -> ByteArrayInputStream(clip.copyOfRange(from, to + 1)) }
+        "/cut-unsaid.mp4" -> ranged(clip.size, request, "video/mp4") { from, to -> unsaid(clip.copyOfRange(from, to + 1)) }
+        "/skipped.mp4" -> ranged(clip.size, request, "video/mp4") { from, _ -> ByteArrayInputStream(clip.copyOfRange(from, clip.size)) }
+        else -> text("<title>page</title>")
+      }
+    }
+    loads(web, "$HOST/")
+    fun part(path: String, range: String) = later(web, "fetch('$path', {headers: {Range: '$range'}}).then(async r => r.status + ' ' + r.headers.get('Content-Range') + ' ' + await r.text())")
+    assertEquals("206 bytes 3-5/10 3456789", part("/ten", "bytes=3-5"))
+    assertEquals("206 bytes 8-9/10 89", part("/ten", "bytes=8-"))
+    assertEquals("failed TypeError", part("/cut", "bytes=3-5"))
+    assertEquals("206 bytes 0-3/10 0123", part("/cut", "bytes=0-3"))
+    // The Mac's player asks for later parts as well, and marks what it asks. A clip this short it may have in one.
+    if (android.os.Build.FINGERPRINT == "robolectric") for (path in listOf("/ten", "/ten-unsaid", "/cut", "/cut-unsaid", "/skipped", "/skipped-unsaid")) {
+      fun player(range: String) = later(web, "fetch('$path', {headers: {Range: '$range', 'X-Playback-Session-Id': '1'}}).then(async r => r.status + ' ' + r.headers.get('Content-Range') + ' ' + await r.text())")
+      assertEquals(path, "206 bytes 0-1/10 01", player("bytes=0-1"))
+      assertEquals(path, "206 bytes 3-5/10 345", player("bytes=3-5"))
+      assertEquals(path, "206 bytes 7-9/10 789", player("bytes=7-"))
+    }
+    for (path in listOf("/whole.mp4", "/unsaid.mp4", "/pipe.mp4", "/long.mp4", "/cut.mp4", "/cut-unsaid.mp4", "/skipped.mp4")) {
+      val video = "const v = document.createElement('video'); v.muted = true; v.preload = 'auto'; v.onerror = () => k('error'); v.onseeked = () => { const w = v.videoWidth; v.removeAttribute('src'); v.load(); v.remove(); k('there ' + w) }; " +
+        "v.onloadeddata = () => { v.currentTime = v.duration / 2 }; v.src = '$path'; document.body.append(v)"  // one at a time: a device's decoders run out
+      assertEquals(path, "there 640", later(web, "new Promise(k => { $video })"))
+    }
+  }
+
   /** The older method, whose view the newer one calls by itself. */
   @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
   @Test fun theOlderMethodIsAskedToo() {
