@@ -55,6 +55,8 @@ import javax.net.ssl.SSLSocket;
  * that is not there). A host whose page takes only the real
  * certificate is carried with its TLS untouched, except where something has to answer or read it.
  *
+ * <p>Once the app may answer requests itself ({@link #ask}) they are read one by one instead, by {@link PageReader}.
+ *
  * <p>Any process on this Mac can reach the port, so a CONNECT needs this run's password.
  */
 public final class PageProxy {
@@ -71,6 +73,20 @@ public final class PageProxy {
 
   private record Failed(Failure failure, Net.Route route) {}
 
+  /** A request of a page's. `view`: what webview.m put on it to tell whose it is, or null. The headers are as WebKit sent them. */
+  public record Ask(String method, String url, String view, Map<String, String> headers) {}
+
+  /** What the app has for it. `body` null: nothing. */
+  public record Answer(int status, String reason, Map<String, String> headers, InputStream body) {}
+
+  public interface Asker {
+    /** Null: it is for the server. On a thread of the connection's, which may wait here. */
+    Answer ask(Ask request) throws IOException;
+  }
+
+  /** Where a connection goes. */
+  record Way(String host, int port, boolean tls, Net.Route route, InetAddress literal) {}
+
   // Not final: the check shortens them.
   static int headMs = 10_000, setupMs = 60_000, handshakeMs = 15_000;
   /** A server that takes nothing of what a page sends for this long, or says nothing after the page has ended. */
@@ -84,7 +100,7 @@ public final class PageProxy {
 
   private static PageProxy running;
 
-  private final boolean noNetwork;
+  private final boolean noNetwork, noServer;
   private final Predicate<String> untouched;
   private final ServerSocket server;
   private final String user = random(), password = random();
@@ -104,20 +120,24 @@ public final class PageProxy {
     }
   };
   private volatile long forgotten = System.nanoTime();
+  private volatile Asker asker;
+  final PageReader.Memory memory = new PageReader.Memory();
 
-  private PageProxy(boolean noNetwork, Predicate<String> untouched) throws IOException {
+  private PageProxy(boolean noNetwork, boolean noServer, Predicate<String> untouched) throws IOException {
     this.noNetwork = noNetwork;
+    this.noServer = noServer;
     this.untouched = untouched;
     this.server = new ServerSocket(0, 256, InetAddress.getLoopbackAddress());
   }
 
   /**
    * The proxy, started by the first call, whose arguments hold for the process. `noNetwork`: pages reach only mapped
-   * hosts, a recording and `*.localhost`. `untouched`: the hosts whose page takes only the server's own certificate.
+   * hosts, a recording and `*.localhost`. `noServer`: they have what the app answers and nothing else, as the app has no
+   * INTERNET permission. `untouched`: the hosts whose page takes only the server's own certificate.
    */
-  public static synchronized PageProxy start(boolean noNetwork, Predicate<String> untouched) throws IOException {
+  public static synchronized PageProxy start(boolean noNetwork, boolean noServer, Predicate<String> untouched) throws IOException {
     if (running == null) {
-      PageProxy p = new PageProxy(noNetwork, untouched);
+      PageProxy p = new PageProxy(noNetwork, noServer, untouched);
       Net.onOfflineChange(offline -> {
         if (!offline) p.forgetFailures();
       });
@@ -139,6 +159,41 @@ public final class PageProxy {
 
   public String password() {
     return password;
+  }
+
+  /**
+   * From now on `asker` hears of each request before its server does; null: no more. Nobody has read the connections pages have from
+   * before: an HTTP/1.1 one is read from its next request on, and of HTTP/2 the page is told to begin nothing more there. What is on
+   * its way on either is not cut.
+   */
+  public void ask(Asker asker) {
+    boolean first = this.asker == null && asker != null;
+    this.asker = asker;
+    if (first) for (Conn c : open) c.retire();
+  }
+
+  Asker asker() {
+    return asker;
+  }
+
+  /** The app asks for this address itself: not where a redirect leads, or what just failed. */
+  public void anew(String url) {
+    memory.anew(url);
+  }
+
+  /** Whether requests to `host` are asked about: not where WebKit goes by itself, or where a page's TLS is not ours. */
+  public boolean asks(String host, boolean tls) {
+    String h = name(host);
+    InetAddress a = literal(h);
+    try {
+      return asker != null && !h.equals("localhost") && !(a instanceof java.net.Inet6Address) && !(a != null && thisMac(a)) && !relays(h, Net.route(h)) && !(tls && a == null && !nameable(h));
+    } catch (IOException e) {
+      return true;
+    }
+  }
+
+  private boolean relays(String host, Net.Route route) {
+    return mayRelay(route) && (refusing.containsKey(host) || untouched.test(host));
   }
 
   /** The key of every certificate this proxy answers with. No other server has it. */
@@ -189,7 +244,7 @@ public final class PageProxy {
   // ------------------------------------------------------------------ connections
 
   /** A page's connection and the one to its server. */
-  private static final class Conn {
+  static final class Conn {
     final Socket client;
     final long began = System.nanoTime();
     private Socket up;
@@ -203,6 +258,24 @@ public final class PageProxy {
     volatile boolean asked;
     /** The host:port this connection has reached. */
     volatile String reached;
+    /** Its bytes are carried unread, though they could be read; and it is a WebSocket's, which its page keeps. */
+    volatile boolean piped, socket;
+    /** The page speaks HTTP/2 on it. */
+    volatile boolean two;
+    /** From before the app was asked about requests. */
+    private volatile boolean retired;
+    /** The page's word was the last. */
+    private volatile boolean pageLast;
+    /** A request on a retired connection, which is no pipe any more. */
+    private volatile byte[] over;
+    /** What an HTTP/2 server says to the page. */
+    private volatile Frames frames;
+
+    void retire() {
+      retired = true;
+      Frames f = frames;
+      if (f != null) Thread.ofVirtual().name("apksim-webview-conn").start(f::goAway);  // the page may take nothing just now, and this is the app's main thread
+    }
 
     Conn(Socket client) {
       this.client = client;
@@ -251,7 +324,7 @@ public final class PageProxy {
     }
   }
 
-  private static void quiet(Closeable s) {
+  static void quiet(Closeable s) {
     try {
       if (s != null) s.close();
     } catch (IOException e) {
@@ -347,58 +420,125 @@ public final class PageProxy {
     }
     Net.Route route = Net.route(host);
     InetAddress literal = literal(host);
-    boolean local = host.equals("localhost") || host.endsWith(".localhost");
-    // A recording that is still being filled (--network-unmatched fetch:) asks real servers, after a lookup.
-    boolean answered = Net.hostMap.containsKey(host) || Net.mode == Net.Mode.REPLAY && (!noNetwork || Net.fetched == null);
-    String no = literal != null && thisMac(literal) ? host + " is this Mac, which a page reaches without a proxy"
-        : noNetwork && !local && !answered ? "no network (--no-network): " + host + " is neither a --network-host nor in a recording" : null;
-    if (no != null) {
-      failed(host, port, route, Reason.BLOCKED, no);
-      refuse(c, no);
+    Way way = new Way(host, port, false, route, literal);
+    boolean nameable = literal != null || nameable(host), only = relays(host, route), relays = only || !nameable && mayRelay(route);
+    if (asker != null && !only && !(literal != null && thisMac(literal))) {
+      read(c, way, nameable);
       return;
     }
-    Failure just = justFailed(host, port, route);
-    if (just != null) {
-      refuse(c, just.message);
-      return;
-    }
-    c.within(setupMs);
-    c.reaching = true;
     Socket raw;
     try {
-      List<InetSocketAddress> at = new ArrayList<>();
-      // Neither is looked up: the first is this Mac by definition, the engine knows where the second goes.
-      if (local) at.add(new InetSocketAddress(InetAddress.getByAddress(host, new byte[] {127, 0, 0, 1}), port));
-      else if (answered) at.add(InetSocketAddress.createUnresolved(host, port));
-      else for (InetAddress a : literal != null ? new InetAddress[] {literal} : InetAddress.getAllByName(host)) at.add(new InetSocketAddress(a, port));
-      raw = reach(c, at);
+      raw = connected(c, way);
     } catch (IOException e) {
-      failed(c, host, port, route, e);
       refuse(c, String.valueOf(e.getMessage()));
       return;
     }
-    c.reaching = false;
     c.client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
     c.due = 0;  // the page may keep it for later
-    boolean nameable = literal != null || nameable(host);
-    if (mayRelay(route) && (!nameable || refusing.containsKey(host) || untouched.test(host))) {
-      if (Tap.on && said.add(host)) Net.log("network: pages' TLS to " + host + " is carried untouched ("
-          + (nameable ? "only its own certificate is accepted there" : "Java's TLS takes no such name") + "): not recorded");
-      succeeded(c, host, port);
-      pipe(c, c.client, raw, new byte[0]);
+    c.piped = !relays;
+    if (relays) {
+      relay(c, raw, way, nameable, new byte[0]);
       return;
     }
     byte[] first = first(c, raw);
     if (first == null) return;
     if (first.length == 0 || first[0] != 0x16) {
       succeeded(c, host, port);
-      pipe(c, c.client, raw, first);
+      piped(c, c.client, raw, first, way);
     } else if (nameable) {
       tls(c, raw, host, port, route, first);
     } else {
       failed(host, port, route, Reason.TLS, "Java's TLS takes no name like " + host + ", so nothing can stand in for the server there");
       c.reset();
     }
+  }
+
+  private void relay(Conn c, Socket raw, Way way, boolean nameable, byte[] first) throws IOException {
+    if (Tap.on && said.add(way.host)) Net.log("network: pages' TLS to " + way.host + " is carried untouched ("
+        + (nameable ? "only its own certificate is accepted there" : "Java's TLS takes no such name") + "): not recorded");
+    succeeded(c, way.host, way.port);
+    pipe(c, c.client, raw, first);
+  }
+
+  /** A connection to where `way` leads, or why there is none, which {@link #failure} has then. */
+  private Socket connected(Conn c, Way way) throws IOException {
+    String host = way.host;
+    int port = way.port;
+    boolean local = host.equals("localhost") || host.endsWith(".localhost");
+    // A recording that is still being filled (--network-unmatched fetch:) asks real servers, after a lookup.
+    boolean answered = Net.hostMap.containsKey(host) || Net.mode == Net.Mode.REPLAY && (!noNetwork || Net.fetched == null);
+    String no = way.literal != null && thisMac(way.literal) ? host + " is this Mac, which a page reaches without a proxy"
+        : noServer ? "the app has no INTERNET permission"
+        : noNetwork && !local && !answered ? "no network (--no-network): " + host + " is neither a --network-host nor in a recording" : null;
+    if (no != null) {
+      failed(host, port, way.route, Reason.BLOCKED, no);
+      throw new IOException(no);
+    }
+    Failure just = justFailed(host, port, way.route);
+    if (just != null) throw new IOException(just.message);
+    c.within(setupMs);
+    c.reaching = true;
+    try {
+      List<InetSocketAddress> at = new ArrayList<>();
+      // Neither is looked up: the first is this Mac by definition, the engine knows where the second goes.
+      if (local) at.add(new InetSocketAddress(InetAddress.getByAddress(host, new byte[] {127, 0, 0, 1}), port));
+      else if (answered) at.add(InetSocketAddress.createUnresolved(host, port));
+      else for (InetAddress a : way.literal != null ? new InetAddress[] {way.literal} : InetAddress.getAllByName(host)) at.add(new InetSocketAddress(a, port));
+      Socket raw = reach(c, at);
+      c.reaching = false;
+      return raw;
+    } catch (IOException e) {
+      failed(c, host, port, way.route, e);
+      throw e;
+    }
+  }
+
+  // ------------------------------------------------------------------ requests the app is asked about
+
+  /** The page is answered before any server is: the app may have something for a host that is not there. */
+  private void read(Conn c, Way way, boolean nameable) throws IOException {
+    c.client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+    c.due = 0;
+    byte[] first = new byte[1 << 14];
+    int n = c.client.getInputStream().read(first);
+    if (n < 0) return;
+    first = Arrays.copyOf(first, n);
+    if (first[0] != 0x16) {
+      new PageReader(this, c, c.client, first, way).run();
+      return;
+    }
+    if (!nameable && mayRelay(way.route)) {
+      Socket raw;
+      try {
+        raw = connected(c, way);
+      } catch (IOException e) {
+        c.reset();
+        return;
+      }
+      relay(c, raw, way, false, first);
+      return;
+    }
+    if (!nameable) {
+      failed(way.host, way.port, way.route, Reason.TLS, "Java's TLS takes no name like " + way.host + ", so nothing can stand in for the server there");
+      c.reset();
+      return;
+    }
+    SSLSocket page = page(c, way, first, offered -> offered.contains("http/1.1") ? "http/1.1" : "");
+    if (page != null) new PageReader(this, c, page, new byte[0], new Way(way.host, way.port, true, way.route, way.literal)).run();
+  }
+
+  /** The server of a request the app leaves to it, whoever that is by its certificate. */
+  Socket reach(Conn c, Way way) throws IOException {
+    Socket raw = connected(c, way);
+    Socket up = way.tls ? verified(c, raw, way, "http/1.1") : raw;
+    c.due = 0;
+    succeeded(c, way.host, way.port);
+    return up;
+  }
+
+  /** A server that was there ended the connection, or said nothing that could be read. */
+  void lost(Conn c, Way way, IOException e) {
+    failed(c, way.host, way.port, way.route, e);
   }
 
   /** Whether the JDK's TLS takes this name, from a page and to a server: not one with "_", which browsers do. */
@@ -462,7 +602,7 @@ public final class PageProxy {
 
   /** Whether a connection may be carried without anything here reading it. */
   private boolean mayRelay(Net.Route route) {
-    return !noNetwork && route != Net.Route.MITM;
+    return !noNetwork && !noServer && route != Net.Route.MITM;
   }
 
   /** The page's TLS ends here, once the server has shown who it is and which protocol it takes of those the page offers. */
@@ -473,37 +613,141 @@ public final class PageProxy {
     int length = (hello[3] & 0xff) << 8 | hello[4] & 0xff;
     if (length > 18_432) return;  // no TLS record is longer
     hello = atLeast(5 + length, hello, in);
-    c.reaching = true;
-    SSLSocket up;
+    Way way = new Way(host, port, true, route, null);
+    String[] protocols;
     try {
-      up = (SSLSocket) Net.createSocket(NetEngine.upstreamTls(), raw, host, port, true);
-      SSLParameters p = up.getSSLParameters();
-      p.setApplicationProtocols(DeviceProxy.Hello.parse(hello).alpn().stream().filter(a -> a.matches("[!-~]+")).toArray(String[]::new));
-      p.setEndpointIdentificationAlgorithm("HTTPS");
-      up.setSSLParameters(p);
-      up.startHandshake();
-    } catch (Exception | LinkageError e) {
-      failed(c, host, port, route, e instanceof IOException io ? io : new SSLException(e));
+      protocols = DeviceProxy.Hello.parse(hello).alpn().stream().filter(a -> a.matches("[!-~]+")).toArray(String[]::new);
+    } catch (Exception e) {
+      failed(c, host, port, route, new SSLException(e));
       c.reset();
       return;
     }
-    c.reaching = false;
+    SSLSocket up;
+    try {
+      up = verified(c, raw, way, protocols);
+    } catch (IOException e) {
+      c.reset();
+      return;
+    }
     String agreed = up.getApplicationProtocol();
+    SSLSocket page = page(c, way, hello, offered -> agreed == null ? "" : agreed);
+    if (page == null) return;
+    succeeded(c, host, port);
+    c.two = "h2".equals(agreed);
+    if (c.two) {
+      c.frames = new Frames(page);
+      if (c.retired) c.frames.goAway();
+    }
+    piped(c, page, up, new byte[0], new Way(host, port, true, route, literal(host)));
+  }
+
+  /** A pipe, until the app is to be asked about what comes next on it. */
+  private void piped(Conn c, Socket page, Socket up, byte[] first, Way way) throws IOException {
+    pipe(c, page, up, first);
+    byte[] over = c.over;
+    if (over == null) return;
+    c.over = null;  // a WebSocket's may be a pipe again
+    c.piped = false;
+    new PageReader(this, c, page, over, way).run();
+  }
+
+  /** An HTTP/2 server's frames on their way to the page, to put one of ours between two. */
+  static final class Frames {
+    private static final int GOAWAY = 7;
+    private final Socket page;
+    private final byte[] head = new byte[9];
+    private int have;  // of the next frame's head
+    private long left;  // of the frame that is on its way
+    private boolean wanted, said;
+    private boolean more;  // headers go on in the next frame, before which there may be no other
+
+    Frames(Socket page) {
+      this.page = page;
+    }
+
+    /** No new streams, for whatever number: those there are go on. The page opens another connection for the next. */
+    synchronized void goAway() {
+      wanted = true;
+      try {
+        between();
+      } catch (IOException e) {
+        // it has ended, which its own threads see
+      }
+    }
+
+    synchronized void write(byte[] b, int n) throws IOException {
+      OutputStream out = page.getOutputStream();
+      int from = 0;
+      for (int at = 0; at < n; ) {
+        if (left > 0) {
+          int m = (int) Math.min(left, n - at);
+          left -= m;
+          at += m;
+        } else {
+          head[have++] = b[at++];
+          if (have < head.length) continue;
+          have = 0;
+          left = (head[0] & 0xff) << 16 | (head[1] & 0xff) << 8 | head[2] & 0xff;
+          began = true;
+          if (head[3] == 1 || head[3] == 5 || head[3] == 9) more = (head[4] & 4) == 0;  // HEADERS, PUSH_PROMISE, CONTINUATION; END_HEADERS
+        }
+        if (wanted && !said && !more && left == 0 && have == 0) {
+          out.write(b, from, at - from);
+          from = at;
+          between();
+        }
+      }
+      out.write(b, from, n - from);
+      out.flush();
+    }
+
+    private boolean began;  // the server's SETTINGS come first
+
+    private void between() throws IOException {
+      if (said || !began || more || left > 0 || have > 0) return;
+      said = true;
+      page.getOutputStream().write(new byte[] {0, 0, 8, GOAWAY, 0, 0, 0, 0, 0, 0x7f, -1, -1, -1, 0, 0, 0, 0});
+      page.getOutputStream().flush();
+    }
+  }
+
+  /** TLS with the server, which has shown who it is then. */
+  private SSLSocket verified(Conn c, Socket raw, Way way, String... protocols) throws IOException {
+    c.within(handshakeMs);
+    c.reaching = true;
+    try {
+      SSLSocket up = (SSLSocket) Net.createSocket(NetEngine.upstreamTls(), raw, way.host, way.port, true);
+      SSLParameters p = up.getSSLParameters();
+      p.setApplicationProtocols(protocols);
+      p.setEndpointIdentificationAlgorithm("HTTPS");
+      up.setSSLParameters(p);
+      up.startHandshake();
+      c.reaching = false;
+      return up;
+    } catch (Exception | LinkageError e) {
+      IOException why = e instanceof IOException io ? io : new SSLException(e);
+      failed(c, way.host, way.port, way.route, why);
+      throw why;
+    }
+  }
+
+  /** TLS with the page, by a certificate of ours. `hello`: what it said first. Null: it did not take that. */
+  private SSLSocket page(Conn c, Way way, byte[] hello, java.util.function.Function<List<String>, String> protocol) throws IOException {
     c.within(handshakeMs);
     SSLSocket page = (SSLSocket) context().getSocketFactory().createSocket(c.client, new ByteArrayInputStream(hello), true);
-    names.put(page, host);
+    names.put(page, way.host);
     try {
-      page.setHandshakeApplicationProtocolSelector((s, offered) -> agreed == null ? "" : agreed);
+      page.setHandshakeApplicationProtocolSelector((s, offered) -> protocol.apply(offered));
       page.startHandshake();
     } catch (IOException e) {
-      if (!c.closed()) leafRefused(c, host, port, route, String.valueOf(e.getMessage()));
-      return;
+      if (!c.closed()) leafRefused(c, way.host, way.port, way.route, String.valueOf(e.getMessage()));
+      return null;
     } finally {
       names.remove(page);
     }
-    hungUp.remove(host);
-    succeeded(c, host, port);
-    pipe(c, page, up, new byte[0]);
+    hungUp.remove(way.host);
+    c.due = 0;
+    return page;
   }
 
   private static byte[] atLeast(int n, byte[] have, InputStream in) throws IOException {
@@ -532,17 +776,29 @@ public final class PageProxy {
 
   /** Carries both ways until the server has ended, or the page has and the server says no more. `first`: what the page said already. */
   private static void pipe(Conn c, Socket page, Socket up, byte[] first) throws IOException {
+    pipe(c, page, up, first, page.getInputStream(), Net.inputStream(up));
+  }
+
+  static void pipe(Conn c, Socket page, Socket up, byte[] first, InputStream fromPage, InputStream fromServer) throws IOException {
     c.due = 0;
-    InputStream fromPage = page.getInputStream(), fromServer = Net.inputStream(up);
     OutputStream toPage = page.getOutputStream(), toServer = Net.outputStream(up);
     Thread asking = Thread.ofVirtual().name("apksim-webview-conn").start(() -> {
       try {
         byte[] b = new byte[1 << 14];
         System.arraycopy(first, 0, b, 0, first.length);
         for (int n = first.length > 0 ? first.length : fromPage.read(b); n >= 0; n = fromPage.read(b)) {
+          if (c.piped && !c.socket) {
+            if (c.retired && !c.two && !c.pageLast) {  // what comes after an answer is a request
+              c.over = Arrays.copyOf(b, n);
+              quiet(up);
+              return;
+            }
+            c.socket = !c.two && new String(b, 0, n, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT).contains("upgrade: websocket");
+          }
           c.within(stuckMs);
           toServer.write(b, 0, n);
           toServer.flush();
+          c.pageLast = true;
           c.due = 0;
         }
         c.asked = true;
@@ -556,20 +812,26 @@ public final class PageProxy {
     try {
       byte[] b = new byte[1 << 14];
       for (int n; (n = fromServer.read(b)) >= 0; ) {
-        toPage.write(b, 0, n);
-        toPage.flush();
+        if (c.frames != null) {
+          c.frames.write(b, n);
+        } else {
+          toPage.write(b, 0, n);
+          toPage.flush();
+        }
+        c.pageLast = false;
         if (c.asked) c.within(quietMs);
       }
+      if (c.over != null) return;
       page.shutdownOutput();
       // Closed at once, what the page has not read yet could be lost.
       asking.join(Duration.ofSeconds(2));
     } catch (IOException e) {
-      c.reset();
+      if (c.over == null) c.reset();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     } finally {
       // The tap hears of the end from this stream: stuck on the page, this thread was not reading it.
-      c.close();
+      if (c.over == null) c.close();
       quiet(fromServer);
     }
   }

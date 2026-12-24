@@ -212,6 +212,18 @@ too, and looks no name up itself.
   take, such as `my_app.example.com`, is relayed too: the JDK refuses a page's hello that names it and sends no such name to a
   server. The log says once that such a host is not recorded. Never with `noNetwork` or on a `MITM` route, where something
   here must answer: the page's load then fails.
+- **Read, once somebody asks** (`ask(Asker)`, for `shouldInterceptRequest`): from then on `net/PageReader` has each new connection, in place of the pipe.
+  It offers the page HTTP/1.1 only, reads one request after the other, and asks the `Asker` about each before the server hears of it. An answer
+  goes to the page in chunks, without the headers that are the connection's business (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`) and without `Set-Cookie`; null sends the request on, so the server is
+  connected to only then. A kept server connection that turns out to be closed is tried anew for a request without a body that is not a POST. An answer of the server's that is
+  cut short, in its headers too, is a reset for the page here too. 256 KB of headers at most.
+  - The header `X-Apksim-View` says which view asks, is handed to the `Asker` and taken out before anything goes on.
+  - Where a redirect of the server's leads is not asked about, as on a device, once per redirect; nor is the second try WebKit makes by itself of a request that failed, unless the page itself had given it up (`Memory`).
+    `anew(url)` says that the app itself wants that address again.
+  - A connection from before is read from the next request on it (`Conn.over`), with a server connection of its own. On an HTTP/2 one the page is told to begin nothing more (`Frames`: a GOAWAY for the
+    highest number there is, between two frames of the server's), so it opens another, and what is on its way there ends in peace.
+  - Not read, so not asked about: relayed hosts, https to a name the JDK's TLS does not take, and what a WebSocket says (`asks(host, tls)` tells).
+  - `noServer` (an app without the INTERNET permission) lets the app answer and connects to nothing.
 - **Where a page may go:** loopback addresses and this Mac's own are refused (WebKit goes to them without any proxy). A
   name that a lookup finds there is not: the app may use it too.
   `*.localhost` is 127.0.0.1 without a lookup, always. With `noNetwork` only that, mapped hosts and a replayed recording are
@@ -232,8 +244,8 @@ too, and looks no name up itself.
   connection. A connection has two virtual threads.
 
 Checked by `scripts/check-page-proxy.sh` with the JDK's client, and with WebKit by `webview-check.py` part `web` (a recording and its replay, offline, the reasons
-of failures, `--no-network`). Not done: `shouldInterceptRequest`,
-reading a relayed host, https to a name with an underscore under `noNetwork`, replay or a rule, a server's chain for
+of failures, `--no-network`, and `shouldInterceptRequest`, with `WebViewInterceptTest` in parts `tests`, `offline` and `closed`). Not done:
+HTTP/2 while requests are read, reading a relayed host, https to a name with an underscore under `noNetwork`, replay or a rule, a server's chain for
 `onReceivedSslError`, client certificates. If an app has put Conscrypt first
 among the security providers, the JDK's TLS fails ("Could not generate XDH keypair"), here as in the engine; with Bouncy
 Castle first it works.
