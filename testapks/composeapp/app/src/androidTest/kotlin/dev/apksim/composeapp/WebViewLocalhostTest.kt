@@ -390,6 +390,8 @@ class WebViewLocalhostTest {
   @Test fun anAppsStreamIsClosedOnce() {
     val closes = java.util.concurrent.atomic.AtomicInteger()
     val web = web { request ->
+      if (request.url.path == "/split") return@web WebResourceResponse(null, null,
+        java.io.SequenceInputStream("<".byteInputStream(), "html><title>split</title>".byteInputStream()))
       if (request.url.path != "/data") return@web text("<title>page</title>")
       WebResourceResponse("text/plain", "utf-8", object : ByteArrayInputStream("body".toByteArray()) {
         override fun close() { closes.incrementAndGet() }
@@ -399,6 +401,8 @@ class WebViewLocalhostTest {
     assertEquals("body", later(web, "fetch('/data').then(r => r.text())"))
     waitFor("the stream to close") { closes.get() > 0 }
     assertEquals(1, closes.get())
+    loads(web, "http://localhost/split")
+    assertEquals("split", evaluate(web, "document.title"))
   }
 
   @Test fun aFileIsForTheDownloadListener() {

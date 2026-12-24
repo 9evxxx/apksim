@@ -168,12 +168,13 @@ final class PageHandled {
       int first = 0;
       Map<String, String> all = new LinkedHashMap<>(headers);
       if (value(all, "Content-Type").isEmpty() && a.status() != 204) {  // WebKit would take the page for a file
-        first = in.read(piece);
-        String type = first <= 0 ? "text/plain" : PageFiles.type(String.valueOf(Uri.parse(ask.url()).getPath()), new ByteArrayInputStream(piece, 0, first));
+        // URLConnection examines up to 16 bytes. A short first read can end in the middle of "<html>".
+        first = in.readNBytes(piece, 0, 16);
+        String type = first == 0 ? "text/plain" : PageFiles.type(String.valueOf(Uri.parse(ask.url()).getPath()), new ByteArrayInputStream(piece, 0, first));
         all.put("Content-Type", main && type.equals("application/octet-stream") ? "text/plain" : type);
       }
       if (!Mac.nativeTaskAnswer(key, a.status(), list(all))) return 0;
-      if (first < 0 || first > 0 && !Mac.nativeTaskData(key, piece, first)) return 0;
+      if (first > 0 && !Mac.nativeTaskData(key, piece, first)) return 0;
       for (int n; (n = in.read(piece)) >= 0; ) if (n > 0 && !Mac.nativeTaskData(key, piece, n)) return 0;
     }
     return 0;

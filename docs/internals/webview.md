@@ -432,6 +432,7 @@ Capacitor and Cordova have their pages at `https://localhost/` or `http://localh
 - A program of this Mac's own at port 443 or 80 is asked for what the app leaves, at 127.0.0.1 and then ::1.
 
 `PageHandled` passes each read straight to WebKit. A second buffer would wait for the next chunk or gzip block with the first event still in hand.
+Only an answer without a content type needs a look at the first 16 bytes, which may come in several reads.
 It closes an app's stream once when it finishes. Cancelling a fetch closes a server connection straight away. An app's own blocked read has to return first, as on the device.
 
 `WebViewLocalhostTest` (16 tests) says the same on the API 36 emulator. `WebViewInterceptTest` was run on an API 36 emulator as well (WebView 133, 2026-12-23), and what it says there is what is written above. What differs: a device asks about `data:` too, wants a `/favicon.ico` for each site,
