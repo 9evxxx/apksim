@@ -2663,6 +2663,7 @@ final class AdbShell {
             org.robolectric.Shadows.shadowOf(app()).denyPermissions(p);
           }
         }
+        if (a[1].equals("revoke")) SystemFeatures.permissionLost();
         return "ok";
       }
       default -> {
