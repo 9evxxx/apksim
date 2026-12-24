@@ -115,13 +115,38 @@ public final class PageFetch implements AutoCloseable {
         PageFetch.this.close();
       }
     };
-    if (gzip) {
-      PushbackInputStream back = new PushbackInputStream(whole);
-      int first = back.read();
-      if (first >= 0) back.unread(first);
-      whole = first < 0 ? back : new GZIPInputStream(back, 1 << 13);
+    return new PageProxy.Answer(status, s.length > 2 ? s[2] : "", new LinkedHashMap<>(headers), gzip ? new Gzip(whole) : whole);
+  }
+
+  /** GZIPInputStream reads its header in the constructor. A server may send the first event much later. */
+  private static final class Gzip extends InputStream {
+    private final PushbackInputStream raw;
+    private InputStream decoded;
+
+    Gzip(InputStream in) {
+      raw = new PushbackInputStream(in);
     }
-    return new PageProxy.Answer(status, s.length > 2 ? s[2] : "", new LinkedHashMap<>(headers), whole);
+
+    private InputStream stream() throws IOException {
+      if (decoded == null) {
+        int first = raw.read();
+        if (first >= 0) raw.unread(first);
+        decoded = first < 0 ? raw : new GZIPInputStream(raw, 1 << 13);
+      }
+      return decoded;
+    }
+
+    @Override public int read() throws IOException {
+      return stream().read();
+    }
+
+    @Override public int read(byte[] b, int off, int len) throws IOException {
+      return len == 0 ? 0 : stream().read(b, off, len);
+    }
+
+    @Override public void close() throws IOException {
+      (decoded == null ? raw : decoded).close();
+    }
   }
 
   /** Where an answer leads, or null: it does not. */

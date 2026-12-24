@@ -717,6 +717,21 @@ final class PageProxyCheck {
     same("200 ", () -> fetched("HEAD", at + "/a", Map.of(), null), "HEAD");
     same("200 " + "un".repeat(50_000), () -> fetched("http://127.0.0.1:" + zipped + "/"), "gzip is undone");
     same("200 ", () -> fetched("http://127.0.0.1:" + zipped + "/empty"), "and nothing is none");
+    CompletableFuture<Boolean> headers = new CompletableFuture<>();
+    int delayed = serve((s, in, out) -> {
+      while (!Net.readLine(in).isEmpty()) {}
+      out.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: text/event-stream\r\n\r\n".getBytes());
+      out.flush();
+      headers.get(5, TimeUnit.SECONDS);
+      out.write(zip);
+    });
+    try (PageFetch first = new PageFetch(proxy)) {
+      PageProxy.Answer a = first.answer(new PageProxy.Ask("GET", "http://127.0.0.1:" + delayed + "/", null, Map.of()), null);
+      headers.complete(true);
+      try (InputStream in = a.body()) {
+        check(in.read() == 'u', "the page hears the headers before a gzip stream starts");
+      }
+    }
     same("302 to " + at + "/there?a=b#c", () -> fetched(at + "/go"), "a redirect keeps the fragment for the page");
     same(at + "/sign/in?step=2#done", () -> PageReader.resolved(at + "/sign/in?step=1", "?step=2#done"), "a new query keeps the path");
     same(at + "/login?q=%7B1%7D", () -> PageReader.resolved(at + "/s?f=a|b", "/login?q={1}"), "a relative address beside a raw query");
