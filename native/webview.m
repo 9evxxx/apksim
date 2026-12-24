@@ -56,7 +56,7 @@ enum {                 // the same numbers in Mac.java
   EV_RESOURCE = 22,     // 0 | url: a request is sent for it. 1: a script of a page from a file has read it, though the server does not say it may
   EV_HTTP_ERROR = 23,   // status, 1: the page itself | url, method, MIME type, encoding, then each header's name and value
   EV_FAILED_PART = 24,  // code | url, method, domain: something in the page did not load
-  EV_DOWNLOAD = 25,     // bytes or -1 | url, Content-Disposition, MIME type: a file, which is not loaded
+  EV_DOWNLOAD = 25,     // bytes or -1, 1: the page itself, whose EV_ERROR is next | url, Content-Disposition, MIME type: a file, which is not loaded
   EV_TASK = 26,         // its number | url, what it asks for of it (Range) or "": a file or content the page wants, answered by nativeTaskResponse, nativeTaskData and nativeTaskEnd
   EV_WEB_TASK = 27,     // its number, 1: the page itself, 1: led there | url, method, then each header's name and value: the same of a web address (WebTasks)
   EV_TASK_GONE = 28,    // its number: the page wants it no more
@@ -1526,17 +1526,17 @@ static BOOL onlyWebKitShows(NSString *type) {
     decisionHandler(WKNavigationResponsePolicyAllow);
     return;
   }
-  if (file && r.forMainFrame) download = r.response;  // said once the page is back in its place
-  else if (file) [self downloads:r.response];
+  if (file && r.forMainFrame) download = r.response;  // said once the load has ended with it
+  else if (file) [self downloads:r.response main:NO];
   refusing(^{ decisionHandler(WKNavigationResponsePolicyCancel); });
 }
 
 // ---- downloads: the app fetches the file itself, if it wants it
 
-- (void)downloads:(NSURLResponse *)r {
+- (void)downloads:(NSURLResponse *)r main:(BOOL)main {
   NSHTTPURLResponse *http = [r isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)r : nil;
   NSString *length = [http valueForHTTPHeaderField:@"Content-Length"];  // the server's: WebKit does not know it of what comes compressed
-  emit(EV_DOWNLOAD, ident, length ? length.longLongValue : r.expectedContentLength, 0, 0,
+  emit(EV_DOWNLOAD, ident, length ? length.longLongValue : r.expectedContentLength, main, 0,
        @[urlString(r.URL), [http valueForHTTPHeaderField:@"Content-Disposition"] ?: @"", r.MIMEType ?: @""]);
 }
 
@@ -1553,7 +1553,7 @@ static BOOL onlyWebKitShows(NSString *type) {
 
 - (void)download:(WKDownload *)file decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)name
     completionHandler:(void (^)(NSURL *))done {
-  if (!destroyed && !([response isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse *)response).statusCode >= 400)) [self downloads:response];
+  if (!destroyed && !([response isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse *)response).statusCode >= 400)) [self downloads:response main:NO];
   done(nil);  // which ends it
 }
 
@@ -1716,8 +1716,8 @@ static NSString *methodOf(id load) {
   download = nil;
   if (file) error = [NSError errorWithDomain:@"apksim.download" code:102 userInfo:error.userInfo];
   if (old) return;
+  if (file) [self downloads:file main:YES];
   [self failed:error of:[self of:navigation] at:nil before:YES];
-  if (file) [self downloads:file];
 }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
   if (![self superseded:navigation]) [self failed:error of:[self of:navigation] at:nil before:NO];

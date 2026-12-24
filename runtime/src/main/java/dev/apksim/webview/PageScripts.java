@@ -556,9 +556,17 @@ final class PageScripts {
       (function () {
         var ask = self.fetch, R = Request, X = XMLHttpRequest.prototype, open = X.open, send = X.send, header = X.setRequestHeader, abort = X.abort;
         var beacon = navigator.sendBeacon, opened = new WeakMap();
-        function lost(body) { return body instanceof Blob || body instanceof FormData; }
+        function kind(o) { return Object.prototype.toString.call(o).slice(8, -1); }  // also of another frame's
+        function lost(body) { return /^(Blob|File|FormData)$/.test(kind(body)); }
+        // What a beacon may have in all, by the Fetch standard: false tells its page to send it in another way.
+        function tooMuch(body) {
+          if (kind(body) !== 'FormData') return body.size > 65536;
+          var all = 0;
+          body.forEach(function (v, name) { all += 100 + name.length + (typeof v === 'string' ? new Blob([v]).size : v.size); });
+          return all > 65536;
+        }
         self.fetch = {fetch(what, init) {
-          var own = init == null ? undefined : init.body, whole = own == null && what instanceof R && !what.bodyUsed && !/^(GET|HEAD)$/.test(what.method);
+          var own = init == null ? undefined : init.body, whole = own == null && kind(what) === 'Request' && !what.bodyUsed && !/^(GET|HEAD)$/.test(what.method);
           if (!lost(own) && !whole) return ask.apply(self, arguments);
           return (async function () {
             var r = new R(what, init), body = await r.arrayBuffer();
@@ -577,21 +585,32 @@ final class PageScripts {
           return result;
         }}.setRequestHeader;
         X.abort = {abort() {
-          opened.delete(this);
-          return abort.apply(this, arguments);
+          var x = this, o = opened.get(x);
+          opened.delete(x);
+          if (o && o.sending) {  // to the page it has been sent, though WebKit has yet to hear of it
+            Object.defineProperty(x, 'readyState', {value: 4, configurable: true});
+            x.dispatchEvent(new Event('readystatechange'));
+            [x.upload, x].forEach(function (at) { ['abort', 'loadend'].forEach(function (e) { at.dispatchEvent(new ProgressEvent(e)); }); });
+            delete x.readyState;
+          }
+          return abort.apply(x, arguments);
         }}.abort;
         X.send = {send(body) {
           var x = this, o = opened.get(x);
           if (!lost(body) || !o || !o.later) return send.apply(x, arguments);
+          if (o.sending) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+          o.sending = true;
           var r = new Response(body), type = r.headers.get('content-type');
           r.arrayBuffer().then(function (bytes) {
             if (opened.get(x) !== o) return;
+            o.sending = false;
             if (type && !o.typed) header.call(x, 'Content-Type', type);
             send.call(x, bytes);
           });
         }}.send;
         if (beacon) navigator.sendBeacon = {sendBeacon(url, body) {
           if (!lost(body)) return beacon.apply(navigator, arguments);
+          if (tooMuch(body)) return false;
           var r = new Response(body), type = r.headers.get('content-type') || '';
           var simple = !type || /^(text\\/plain|application\\/x-www-form-urlencoded|multipart\\/form-data)/i.test(type);
           r.arrayBuffer().then(function (bytes) {

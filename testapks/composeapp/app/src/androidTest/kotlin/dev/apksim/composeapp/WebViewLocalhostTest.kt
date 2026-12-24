@@ -417,6 +417,80 @@ class WebViewLocalhostTest {
     assertEquals("page", evaluate(web, "document.title"))
   }
 
+  /** A load of the app's that brings no page, from a page of its own: that one stays, with all it has. */
+  @Test fun aLoadWithoutAPageLeavesTheOneThereIs() {
+    val waits = java.util.concurrent.CountDownLatch(1)
+    val server = server(CopyOnWriteArrayList()) { a, socket ->
+      when (a.path) {
+        "/report.pdf" -> reply("%PDF", "200 OK", "Content-Type: application/pdf", "Content-Disposition: attachment; filename=report.pdf")
+        "/nothing" -> "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray()
+        "/hangs" -> { waits.countDown(); runCatching { socket.getInputStream().read() }; null }
+        else -> reply("<title>other</title>")
+      }
+    }
+    val web = web { request -> if (request.url.host == "localhost") text("<title>page</title>") else null }
+    val files = CopyOnWriteArrayList<String>()
+    onMain { web.setDownloadListener { url, _, _, _, _ -> files += url } }
+    loads(web, "http://localhost/")
+    evaluate(web, "window.kept = 1")
+    fun stays(after: String) = assertEquals(after, "1 page http://localhost/ 1", evaluate(web, "window.kept + ' ' + document.title") + " " + onMain { "${web.url} ${web.copyBackForwardList().size}" })
+    onMain { web.loadUrl("$server/report.pdf") }
+    waitFor("the file") { files.isNotEmpty() }
+    stays("a file")
+    loads(web, "$server/nothing")
+    stays("204")
+    onMain { web.loadUrl("$server/hangs") }
+    assertTrue("the server is asked", waits.await(10, java.util.concurrent.TimeUnit.SECONDS))
+    evaluate(web, "window.kept++")  // the page there runs until the next one comes
+    evaluate(web, "window.kept--")
+    heard.clear()
+    onMain { web.stopLoading() }
+    waitFor("the end") { heard.any { it.startsWith("finished") } }
+    stays("stopLoading")
+    loads(web, "$server/page")
+    assertEquals("other undefined", evaluate(web, "document.title + ' ' + window.kept"))
+    loads(web, "http://localhost/") { it.goBack() }
+    assertEquals("page", evaluate(web, "document.title"))
+  }
+
+  /** Not by a load of the app's: a splash screen's script, or a link of a text. */
+  @Test fun aPageGoesToTheAppsByItself() {
+    val web = web { request -> if (request.url.host == "localhost") text("<title>${request.url.path}</title>") else null }
+    onMain { web.loadDataWithBaseURL(null, "<title>splash</title><script>onload = () => setTimeout(() => location.replace('https://localhost/home'), 50)</script>", "text/html", "utf-8", null) }
+    waitFor("the app's page") { heard.contains("finished https://localhost/home") }
+    assertEquals("/home https://localhost", evaluate(web, "document.title + ' ' + origin"))
+    assertTrue("$heard", heard.contains("to https://localhost/home false"))
+    assertEquals(listOf("GET /home"), paths().filter { "null" !in it })  // a device asks about the text's data: address too
+  }
+
+  @Test fun aClientSetAfterTheLoadIsAsked() {
+    onMain {
+      val web = WebView(context).also { views += it }
+      web.settings.javaScriptEnabled = true
+      web.loadUrl("https://localhost/late")
+      web.webViewClient = Client { text("<title>${it.url.path}</title>") }
+    }
+    waitFor("the page") { heard.contains("finished https://localhost/late") }
+    assertEquals("/late", evaluate(views.single(), "document.title"))
+    assertTrue("$heard", heard.none { it.startsWith("error") })
+  }
+
+  @Test fun whatIsTooMuchOrGivenUpIsSaid() {
+    val asked = CopyOnWriteArrayList<Asked>()
+    val server = server(asked) { _, _ -> reply("") }
+    val web = web { request -> if (request.url.host == "localhost") text("<title>page</title><iframe></iframe>") else null }
+    loads(web, "http://localhost/")
+    assertEquals("false", evaluate(web, "navigator.sendBeacon('$server/much', new Blob([new Uint8Array(70000)]))"))
+    assertEquals("true", evaluate(web, "navigator.sendBeacon('$server/little', new Blob([new Uint8Array(60000)]))"))
+    waitFor("the beacon") { asked.any { it.path == "/little" } }
+    assertEquals(60000, asked.single { it.path == "/little" }.body.size)
+    assertEquals("abort loadend", evaluate(web, "(() => { const x = new XMLHttpRequest(), all = []; x.onabort = x.onloadend = x.onload = x.onerror = e => all.push(e.type); " +
+      "x.open('POST', '$server/given-up'); x.send(new Blob(['a'])); x.abort(); return all.join(' ') })()"))
+    assertEquals("200", later(web, "fetch('$server/frame', {method: 'POST', body: new frames[0].Blob(['of a frame'])}).then(r => r.status)"))
+    assertEquals("of a frame", String(asked.single { it.path == "/frame" }.body))
+    assertTrue(asked.none { it.path == "/given-up" || it.path == "/much" })
+  }
+
   @Test fun eachViewHasItsOwn() {
     val one = web { text("<title>one</title>") }
     val two = web { text("<title>two</title>") }
