@@ -734,7 +734,12 @@ final class PageProxyCheck {
     }
     same("302 to " + at + "/there?a=b#c", () -> fetched(at + "/go"), "a redirect keeps the fragment for the page");
     same(at + "/sign/in?step=2#done", () -> PageReader.resolved(at + "/sign/in?step=1", "?step=2#done"), "a new query keeps the path");
-    same(at + "/login?q=%7B1%7D", () -> PageReader.resolved(at + "/s?f=a|b", "/login?q={1}"), "a relative address beside a raw query");
+    same(at + "/login?q={1}|2", () -> PageReader.resolved(at + "/s?f=a|b", "/login?q={1}|2"), "what WebKit leaves as it is in a query");
+    same("https://h.test/d/%7Bx%7D/?a=%27b#c%20d", () -> PageReader.resolved("https://h.test/a/b/c?q", "HTTPS://me@H.test:443/d/./e/../{x}/?a='b#c d"), "and what it does not");
+    same("https://h.test/a/x/", () -> PageReader.resolved("https://h.test/a/b/c", "../x/."), "a path from the one there is");
+    same("https://h.test/a?b#c", () -> PageReader.resolved("https://h.test/a?b", "#c"), "a #place alone");
+    same("http://[::1]:8080/%C3%A9", () -> PageReader.resolved("http://h.test", "//[::1]:8080/\u00c3\u00a9"), "another host, and UTF-8");
+    same("app://done?a={b}", () -> PageReader.resolved("https://h.test/", "app://done?a={b}"), "an app's own is left as it is");
 
     System.out.println("== what goes wrong");
     broken(at + "/cut", null, "an answer that is cut");
