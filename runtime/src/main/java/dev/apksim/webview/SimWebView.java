@@ -303,7 +303,7 @@ final class SimWebView {
     }
     if (coming != null) Mac.nativeStop(page.id(), -1, false);  // where it was going itself
     arriving = make(arrivingHandled = handles, page);
-    if (shown) Mac.nativeShown(arriving.id(), true);
+    // Only the page on screen may take pictures: both views would write to the same back bitmap.
   }
 
   /** Its page is there, and the one before goes. */
@@ -314,6 +314,7 @@ final class SimWebView {
     arriving = null;
     Mac.answerAll(was.id());
     was.end().clean();
+    if (shown) Mac.nativeShown(page.id(), true);
     history.forgetItems(false);
     forgetInput();
     focused = false;
@@ -367,7 +368,6 @@ final class SimWebView {
     if (page == null || now == shown) return;
     shown = now;
     Mac.nativeShown(page.id(), now);
-    if (arriving != null) Mac.nativeShown(arriving.id(), now);
     busy();
   }
 
@@ -1272,7 +1272,6 @@ final class SimWebView {
       pictures++;
     }
     Mac.onMain(() -> {
-      if (arriving != null && arriving.id() == id) done.run();  // nothing yet: the picture there is stays
       if (page == null || page.id() != id) return;
       synchronized (this) {
         back = front;

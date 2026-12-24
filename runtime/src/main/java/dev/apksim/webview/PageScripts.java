@@ -576,6 +576,7 @@ final class PageScripts {
           })();
         }}.fetch;
         X.open = {open(method, url, later) {
+          if (opened.get(this)?.aborted) delete this.readyState;
           opened.set(this, {later: arguments.length < 3 || !!later, typed: false});
           return open.apply(this, arguments);
         }}.open;
@@ -586,17 +587,20 @@ final class PageScripts {
         }}.setRequestHeader;
         X.abort = {abort() {
           var x = this, o = opened.get(x);
-          opened.delete(x);
-          if (o && o.sending) {  // to the page it has been sent, though WebKit has yet to hear of it
-            Object.defineProperty(x, 'readyState', {value: 4, configurable: true});
-            x.dispatchEvent(new Event('readystatechange'));
-            [x.upload, x].forEach(function (at) { ['abort', 'loadend'].forEach(function (e) { at.dispatchEvent(new ProgressEvent(e)); }); });
-            delete x.readyState;
-          }
-          return abort.apply(x, arguments);
+          if (o && o.aborted) return;
+          if (!o || !o.sending) return abort.apply(x, arguments);
+          // WebKit still sees an unsent request. Abort it before any handler can open a new one.
+          var stopped = {aborted: true};
+          opened.set(x, stopped);
+          abort.apply(x, arguments);
+          Object.defineProperty(x, 'readyState', {value: 4, configurable: true});
+          x.dispatchEvent(new Event('readystatechange'));
+          [x.upload, x].forEach(function (at) { ['abort', 'loadend'].forEach(function (e) { at.dispatchEvent(new ProgressEvent(e)); }); });
+          if (opened.get(x) === stopped) Object.defineProperty(x, 'readyState', {value: 0, configurable: true});
         }}.abort;
         X.send = {send(body) {
           var x = this, o = opened.get(x);
+          if (o && o.aborted) throw new DOMException('The request is not open.', 'InvalidStateError');
           if (!lost(body) || !o || !o.later) return send.apply(x, arguments);
           if (o.sending) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
           o.sending = true;

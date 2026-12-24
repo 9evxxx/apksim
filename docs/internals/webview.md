@@ -418,17 +418,18 @@ Capacitor and Cordova have their pages at `https://localhost/` or `http://localh
   page goes by itself, and back and forward, it stays, unless it goes to localhost from a view that leaves nothing to us yet (a splash screen's script): `policy` makes that a load of its own, as for a new window, so `location.replace()` adds to the list there.
   The list of the view before is kept (`PageHistory`), by address; `sessionStorage`, scroll positions and moves by `pushState` are not.
 - **The page before stays until the next one is there** (`arriving`, `arrive`, `dropArriving`): both WKWebViews are alive meanwhile, scripts and touches go to the old one, and a load that ends as a file, a 204, by `stopLoading()` or with an error leaves it as it was.
+  Only the old one takes pictures until the new one commits. Both would otherwise write to the same back bitmap.
   While the other is on its way the old one cannot go anywhere itself. A client set after `loadUrl` in the same turn has the load begun again for it (`setWebViewClient`).
 - **A file** as the page itself is told of (`EV_DOWNLOAD`) before the load's end (`EV_ERROR`), after which nothing of that view arrives any more; the app hears of it after both.
 - **Redirects** are followed here: `_willPerformRedirection:newRequest:completionHandler:` (private) has WebKit ask about a page's way as about any. For another origin `Authorization` goes and `Referer` is its origin alone;
   a POST that becomes a GET loses its body and `Content-*`. For another site WebKit may start the request anew in another process: `PageProxy.ledTo` then knows that the app is not to be asked. 20 at most.
 - **Blob, File and FormData** bodies WebKit does not hand over. `PageScripts.BODIES` has fetch, XMLHttpRequest and `sendBeacon` read them into bytes first. A form or worker that posts files all the same is refused with a line on stderr; a Blob from a worker,
   or by a synchronous XMLHttpRequest, arrives empty, and a beacon with one is lost while the page goes. A beacon of more than 64 KB
-  is refused (false), as by the browser, and `abort()` before the bytes are read is heard as after `send()`.
+  is refused (false), as by the browser. An `abort()` before the bytes are read is heard as after `send()`. A retry in `onabort` starts a new request.
 - `_WKResourceLoadDelegate` hears nothing of these: webview.m tells of HTTP errors and failed parts, `intercept` or `leaves` of `onLoadResource`. `<a download>` of such an address is looked at in Java too (`EV_FETCH`), as WebKit's own download would go there itself.
 - **Not yet:** cookies (none are sent or kept for what comes this way, `document.cookie` works), the question before a request to another site (it is sent without one; the answer's CORS headers count as ever), kept connections. Under `--no-network` and without
   the permission a page at localhost is refused as before, as this lets WebKit's rules through for the scheme. Service workers are off in such a view: one would go past the handler. A page at localhost behind a text's base URL has its parts by the old way.
-- As on a device the app is not asked about where a server's redirect leads, localhost included.
+- As on a device the app is not asked about where a server's redirect leads, localhost included. WebKit gets the resolved address directly, as NSURL would escape `|` and braces in a query.
 - A program of this Mac's own at port 443 or 80 is asked for what the app leaves, at 127.0.0.1 and then ::1.
 
 `PageHandled` passes each read straight to WebKit. A second buffer would wait for the next chunk or gzip block with the first event still in hand.

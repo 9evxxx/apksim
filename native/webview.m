@@ -2530,8 +2530,13 @@ JNIEXPORT void JNICALL Java_dev_apksim_webview_Mac_nativeTaskRedirect(JNIEnv *en
     NSString *target = address;
     if (![target containsString:@"#"] && t->url.fragment != nil)
       target = [target stringByAppendingString:[t->url.absoluteString substringFromIndex:[t->url.absoluteString rangeOfString:@"#"].location]];
-    NSURL *to = [NSURL URLWithString:target relativeToURL:t->url].absoluteURL;
-    if (!to || ofTheWeb(to)) to = webAddress(to.absoluteString ?: target, NULL);
+    // PageFetch resolved web addresses already. NSURL would escape | and braces in the query before WebKit sees them.
+    NSURL *to;
+    if ([target hasPrefix:@"http://"] || [target hasPrefix:@"https://"]) to = webAddress(target, NULL);
+    else {
+      to = [NSURL URLWithString:target relativeToURL:t->url].absoluteURL;
+      if (!to || ofTheWeb(to)) to = webAddress(to.absoluteString ?: target, NULL);
+    }
     if (++t->led > 20 || !to || ![t->task respondsToSelector:go]) {
       if (to && t->led <= 20) fprintf(stderr, "[apksim] webview: this macOS's WebKit does not let a request to %s be led elsewhere\n", urlString(t->url).UTF8String);
       fail(t->led > 20 ? NSURLErrorHTTPTooManyRedirects : NSURLErrorBadURL);

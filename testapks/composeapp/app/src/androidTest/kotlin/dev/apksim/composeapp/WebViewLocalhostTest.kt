@@ -1,6 +1,8 @@
 package dev.apksim.composeapp
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.os.Looper
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -269,6 +271,7 @@ class WebViewLocalhostTest {
         "/cut" -> "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 10\r\nContent-Type: text/plain\r\n\r\nabc".toByteArray()
         "/away" -> reply("", "302 Found", "Location: $other/there")
         "/again" -> reply("", "307 Temporary Redirect", "Location: /there")
+        "/query" -> reply("", "302 Found", "Location: /there?q={1}|2")
         "/round" -> reply("", "302 Found", "Location: /round")
         "/gone" -> reply("no", "404 Not Found")
         else -> reply("${a.method} ${String(a.body)}")
@@ -289,6 +292,8 @@ class WebViewLocalhostTest {
     assertEquals("200 false POST text", got("/", "{method: 'POST', body: 'text'}"))
     assertEquals("200 false POST ", got("/", "{method: 'POST', headers: {'Content-Type': 'application/json'}}"))
     assertEquals("200 true POST kept", got("/again", "{method: 'POST', body: 'kept'}"))
+    assertEquals("200 true GET ", got("/query"))
+    assertEquals("/there?q={1}|2", asked.last().path)
     assertEquals("200 true other GET", got("/away", "{method: 'POST', body: 'a', headers: {Authorization: 'Bearer x', 'Content-Type': 'text/plain', 'X-Mine': '1'}}"))
     val led = asked.last().headers
     assertEquals("null 1", "${led["Authorization"]} ${led["X-Mine"]}")
@@ -429,13 +434,21 @@ class WebViewLocalhostTest {
         "/report.pdf" -> reply("%PDF", "200 OK", "Content-Type: application/pdf", "Content-Disposition: attachment; filename=report.pdf")
         "/nothing" -> "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray()
         "/hangs" -> { waits.countDown(); runCatching { socket.getInputStream().read() }; null }
-        else -> reply("<title>other</title>")
+        else -> reply("<title>other</title><body style='background:blue'>")
       }
     }
-    val web = web { request -> if (request.url.host == "localhost") text("<title>page</title>") else null }
+    val web = web { request -> if (request.url.host == "localhost") text("<title>page</title><body style='background:red'>") else null }
+    fun shows(colour: Int) = onMain {
+      val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+      web.draw(Canvas(bitmap).apply { translate(-50f, -50f) })
+      val pixel = bitmap.getPixel(0, 0).also { bitmap.recycle() }
+      listOf<(Int) -> Int>(Color::red, Color::green, Color::blue).all { kotlin.math.abs(it(pixel) - it(colour)) <= 24 }
+    }
     val files = CopyOnWriteArrayList<String>()
     onMain { web.setDownloadListener { url, _, _, _, _ -> files += url } }
     loads(web, "http://localhost/")
+    onMain { web.layout(0, 0, 300, 200) }
+    waitFor("the first picture") { shows(Color.RED) }
     evaluate(web, "window.kept = 1")
     fun stays(after: String) = assertEquals(after, "1 page http://localhost/ 1", evaluate(web, "window.kept + ' ' + document.title") + " " + onMain { "${web.url} ${web.copyBackForwardList().size}" })
     onMain { web.loadUrl("$server/report.pdf") }
@@ -445,13 +458,16 @@ class WebViewLocalhostTest {
     stays("204")
     onMain { web.loadUrl("$server/hangs") }
     assertTrue("the server is asked", waits.await(10, java.util.concurrent.TimeUnit.SECONDS))
+    onMain { web.layout(0, 0, 320, 240) }
     evaluate(web, "window.kept++")  // the page there runs until the next one comes
     evaluate(web, "window.kept--")
     heard.clear()
     onMain { web.stopLoading() }
     waitFor("the end") { heard.any { it.startsWith("finished") } }
     stays("stopLoading")
+    assertTrue("the old picture stays", shows(Color.RED))
     loads(web, "$server/page")
+    waitFor("the new picture") { shows(Color.BLUE) }
     assertEquals("other undefined", evaluate(web, "document.title + ' ' + window.kept"))
     loads(web, "http://localhost/") { it.goBack() }
     assertEquals("page", evaluate(web, "document.title"))
@@ -488,8 +504,11 @@ class WebViewLocalhostTest {
     assertEquals("true", evaluate(web, "navigator.sendBeacon('$server/little', new Blob([new Uint8Array(60000)]))"))
     waitFor("the beacon") { asked.any { it.path == "/little" } }
     assertEquals(60000, asked.single { it.path == "/little" }.body.size)
-    assertEquals("abort loadend", evaluate(web, "(() => { const x = new XMLHttpRequest(), all = []; x.onabort = x.onloadend = x.onload = x.onerror = e => all.push(e.type); " +
-      "x.open('POST', '$server/given-up'); x.send(new Blob(['a'])); x.abort(); return all.join(' ') })()"))
+    assertEquals("abort loadend 0", evaluate(web, "(() => { const x = new XMLHttpRequest(), all = []; x.onabort = x.onloadend = x.onload = x.onerror = e => all.push(e.type); " +
+      "x.open('POST', '$server/given-up'); x.send(new Blob(['a'])); x.abort(); return all.join(' ') + ' ' + x.readyState })()"))
+    assertEquals("200", later(web, "new Promise(resolve => { const x = new XMLHttpRequest(); x.onload = () => resolve(x.status); " +
+      "x.onabort = () => { x.onabort = () => resolve('aborted'); x.open('GET', '$server/retry'); x.send() }; " +
+      "x.open('POST', '$server/given-up'); x.send(new Blob(['a'])); x.abort() })"))
     assertEquals("200", later(web, "fetch('$server/frame', {method: 'POST', body: new frames[0].Blob(['of a frame'])}).then(r => r.status)"))
     assertEquals("of a frame", String(asked.single { it.path == "/frame" }.body))
     assertTrue(asked.none { it.path == "/given-up" || it.path == "/much" })
